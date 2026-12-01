@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/http"
 	"strings"
 	"sync"
 	"time"
@@ -19,6 +20,33 @@ import (
 // lbRootCAPath is where the PKI phase installs the internal root CA on every
 // node; the verify phase uses it to check the balancer certificate chain.
 const lbRootCAPath = "/usr/local/share/ca-certificates/cms_root_ca.crt"
+
+// stackReadyRetry bounds the wait for a just-deployed lab to start serving.
+// Verification runs immediately after the deploy and the cluster can still be
+// settling then: on the 2026-11-30 nightly both masters restarted k3s while
+// the monitoring/CA phases were running, so the database NodePort refused
+// connections for the first ~45 s of verification and every DB-dependent check
+// failed. A stack that never answers still fails every check afterwards; this
+// only absorbs the window in which the cluster heals on its own.
+//
+// It is a variable so tests can shrink the backoff.
+var stackReadyRetry = retry.Config{
+	MaxAttempts: 24,
+	Interval:    5 * time.Second,
+	MaxInterval: 15 * time.Second,
+	Timeout:     3 * time.Minute,
+}
+
+// monitoringProbeRetry gives Prometheus one scrape cycle to catch up with a
+// stack that just came back. The blackbox probes scrape every 15 s, so right
+// after waitForStackReady sees the CMS answer again the last stored
+// probe_success can still be the failure from the previous cycle.
+var monitoringProbeRetry = retry.Config{
+	MaxAttempts: 8,
+	Interval:    5 * time.Second,
+	MaxInterval: 15 * time.Second,
+	Timeout:     90 * time.Second,
+}
 
 // Verifier holds the dependencies needed to check the deployment.
 type Verifier struct {
@@ -40,10 +68,49 @@ type CheckResult struct {
 	Details string
 }
 
+// waitForStackReady gives the lab a bounded chance to answer before the
+// snapshot checks start. It polls the CMS entry point the clients use (the
+// keepalived VIP with the configured vhost), so a 500 from WordPress while
+// MariaDB is still coming back - or a refused connection while kube-proxy
+// reinstalls the NodePort - does not fail every downstream check.
+func (v *Verifier) waitForStackReady(ctx context.Context) {
+	if v.cfg == nil || v.cfg.LBVIP() == "" {
+		return
+	}
+	site := v.site()
+	attempts := 0
+	var last string
+	err := retry.DoContext(ctx, stackReadyRetry, func(attemptCtx context.Context) error {
+		attempts++
+		status, body, err := httpGetWithClient(attemptCtx, cmsHTTPClient, site.httpsBase+"/", site.vhost, functionalTimeout)
+		switch {
+		case err != nil:
+			last = err.Error()
+			return err
+		case status != http.StatusOK:
+			last = fmt.Sprintf("HTTP %d", status)
+			return fmt.Errorf("%s", last)
+		case !strings.Contains(strings.ToLower(body), "wp-"):
+			last = "HTTP 200 without WordPress markup"
+			return fmt.Errorf("%s", last)
+		}
+		return nil
+	})
+	if err != nil {
+		logging.Warn("the CMS did not answer before verification (%s); running the checks anyway", last)
+		return
+	}
+	if attempts > 1 {
+		logging.Info("CMS answered after %d attempt(s) while the lab settled", attempts)
+	}
+}
+
 // VerifyAll executes a full infrastructure health check concurrently.
 func (v *Verifier) VerifyAll(ctx context.Context) error {
 	timer := logging.PhaseStart("Infrastructure Verification")
 	defer timer.End()
+
+	v.waitForStackReady(ctx)
 
 	checks := []func(ctx context.Context) CheckResult{
 		v.phase00,

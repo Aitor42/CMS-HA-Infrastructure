@@ -87,11 +87,6 @@ func (v *Verifier) checkMariaDB(ctx context.Context) e2eOutcome {
 		return o
 	}
 
-	if err := dialTCP(ctx, master, port, 10*time.Second); err != nil {
-		o.detail = fmt.Sprintf("database NodePort %s is unreachable: %v", net.JoinHostPort(master, strconv.Itoa(port)), err)
-		return o
-	}
-
 	script := fmt.Sprintf(
 		"POD=$(kubectl get pod -n cms -l app=mariadb,role=database -o jsonpath='{.items[0].metadata.name}') && "+
 			"kubectl exec -n cms \"$POD\" -- env MYSQL_PWD=%s mysql -h 127.0.0.1 -P 3306 -u %s %s -N -B -e %s",
@@ -107,6 +102,12 @@ func (v *Verifier) checkMariaDB(ctx context.Context) e2eOutcome {
 	// within a bounded budget (the phase 04 check does the same for the same
 	// reason); a database that is really broken fails every attempt. The SQL
 	// drops its throwaway table first, so running it again is safe.
+	//
+	// The TCP dial is inside the same loop: during a k3s restart kube-proxy
+	// stops answering on the NodePort for a few seconds (run 46420417871 saw
+	// "connection refused" on 192.168.10.11:30306 and the port open again 45 s
+	// later), and a single refused dial outside the retry failed the whole
+	// check before the SQL attempt ever ran.
 	var (
 		out      string
 		errOut   string
@@ -114,6 +115,10 @@ func (v *Verifier) checkMariaDB(ctx context.Context) e2eOutcome {
 		lastErr  string
 	)
 	retryErr := retry.DoContext(ctx, retry.Config{MaxAttempts: 10, Interval: 5 * time.Second, MaxInterval: 15 * time.Second, Timeout: 300 * time.Second}, func(attemptCtx context.Context) error {
+		if err := dialTCP(attemptCtx, master, port, 10*time.Second); err != nil {
+			lastErr = fmt.Sprintf("database NodePort %s is unreachable: %v", net.JoinHostPort(master, strconv.Itoa(port)), err)
+			return fmt.Errorf("%s", lastErr)
+		}
 		attemptCtx, attemptCancel := context.WithTimeout(attemptCtx, functionalDBTimeout)
 		defer attemptCancel()
 		var runErr error
@@ -209,28 +214,37 @@ func (v *Verifier) checkMonitoringProbes(ctx context.Context, base string) e2eOu
 	}
 
 	query := url.Values{"query": {"probe_success"}}
-	status, body, err = httpcheck.Get(ctx, base+"/api/v1/query?"+query.Encode(), "", functionalTimeout, false)
-	if err != nil || status != http.StatusOK {
-		o.detail = fmt.Sprintf("query probe_success failed (HTTP %d): %v", status, err)
-		return o
-	}
-	values, err := prom.Values(body)
-	if err != nil {
-		o.detail = fmt.Sprintf("the probe_success payload is unreadable: %v", err)
-		return o
-	}
-	if len(values) == 0 {
-		o.detail = "Prometheus has no probe_success series: blackbox_exporter is not being scraped"
-		return o
-	}
-	up := 0
-	for _, val := range values {
-		if val == 1 {
-			up++
+	var (
+		values []float64
+		up     int
+	)
+	// A settling stack can still carry the previous scrape cycle's failure, so
+	// retry the probe verdict within a bounded budget. A monitoring stack that
+	// is really broken fails every attempt.
+	if err := retry.DoContext(ctx, monitoringProbeRetry, func(attemptCtx context.Context) error {
+		status, body, err := httpcheck.Get(attemptCtx, base+"/api/v1/query?"+query.Encode(), "", functionalTimeout, false)
+		if err != nil || status != http.StatusOK {
+			return fmt.Errorf("query probe_success failed (HTTP %d): %v", status, err)
 		}
-	}
-	if up != len(values) {
-		o.detail = fmt.Sprintf("%d of %d blackbox probes are failing", len(values)-up, len(values))
+		values, err = prom.Values(body)
+		if err != nil {
+			return fmt.Errorf("the probe_success payload is unreadable: %v", err)
+		}
+		if len(values) == 0 {
+			return fmt.Errorf("prometheus has no probe_success series: blackbox_exporter is not being scraped")
+		}
+		up = 0
+		for _, val := range values {
+			if val == 1 {
+				up++
+			}
+		}
+		if up != len(values) {
+			return fmt.Errorf("%d of %d blackbox probes are failing", len(values)-up, len(values))
+		}
+		return nil
+	}); err != nil {
+		o.detail = err.Error()
 		return o
 	}
 
