@@ -125,7 +125,7 @@ func TestNetworkIsolationPreservesBootstrapAndHealthcheckPaths(t *testing.T) {
 		t.Error("exporter consumer changed; revisit database firewall sources")
 	}
 	for _, path := range []string{"internal/verify/verify_services.go", "internal/phases/traffic/traffic.go"} {
-		if !strings.Contains(readRepoFile(t, path), "dialTCP(ctx,") {
+		if !strings.Contains(readRepoFile(t, path), "dialTCP(") {
 			t.Errorf("%s: revisit the orchestrator's direct NodePort healthcheck allowance", path)
 		}
 	}

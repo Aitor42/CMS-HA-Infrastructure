@@ -7,6 +7,9 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/Aitor42/CMS-HA-Infrastructure/internal/retry"
 )
 
 // These tests drive the functional checks against local HTTP servers that
@@ -222,6 +225,12 @@ func TestCheckLoadBalancers(t *testing.T) {
 }
 
 func TestCheckMonitoringProbes(t *testing.T) {
+	// The probe verdict is retried so a settling stack can catch up with the
+	// next scrape; shrink the budget so a failing case does not need 90 s.
+	origRetry := monitoringProbeRetry
+	monitoringProbeRetry = retry.Config{MaxAttempts: 2, Interval: time.Millisecond}
+	t.Cleanup(func() { monitoringProbeRetry = origRetry })
+
 	const (
 		emptyVector = `{"status":"success","data":{"resultType":"vector","result":[]}}`
 		haGauge     = `{"status":"success","data":{"resultType":"vector","result":[{"metric":{},"value":[1700000000,"1"]}]}}`
