@@ -3,7 +3,7 @@ module github.com/Aitor42/CMS-HA-Infrastructure
 go 1.27.4
 
 require (
-	filippo.io/age v1.3.2
+	filippo.io/age v1.4.0
 	github.com/pkg/sftp v1.13.13
 	github.com/spf13/cobra v1.10.2
 	golang.org/x/crypto v0.59.0
