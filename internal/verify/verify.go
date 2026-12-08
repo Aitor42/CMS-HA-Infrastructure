@@ -48,6 +48,20 @@ var monitoringProbeRetry = retry.Config{
 	Timeout:     90 * time.Second,
 }
 
+// grafanaReadyRetry absorbs Grafana's own startup work. The unit binds the
+// HTTP listener and answers /api/health before the dashboard provisioning and
+// the search index have finished; under a CPU-starved monitor node those
+// background writers hold Grafana's SQLite database long enough for the
+// authenticated API to answer 500 "sqlstore.max-retries-reached" (nightly
+// 48074019267). Retrying a transient 5xx is not hiding a real failure: a
+// Grafana that never settles exhausts the budget and still fails verification.
+var grafanaReadyRetry = retry.Config{
+	MaxAttempts: 12,
+	Interval:    5 * time.Second,
+	MaxInterval: 15 * time.Second,
+	Timeout:     90 * time.Second,
+}
+
 // Verifier holds the dependencies needed to check the deployment.
 type Verifier struct {
 	cfg     *config.Config
@@ -502,16 +516,53 @@ func (v *Verifier) phase05(ctx context.Context) CheckResult {
 	// `systemctl is-active` alone passes while a listener is still starting or
 	// after Prometheus rejected a rule file on reload. Probe the same endpoints
 	// the monitoring phase waits for, and confirm the rule groups are loaded.
+	//
+	// The probes are retried: the monitoring phase hands over as soon as
+	// /api/health answers once, but Grafana's dashboard provisioning and search
+	// index can keep the SQLite database locked afterwards, making the health
+	// endpoint answer 500 for a few dozen seconds (nightly 48074019267).
 	cmd := "systemctl is-active prometheus grafana-server prometheus-alertmanager && " +
 		"curl -fsS --max-time 3 -o /dev/null http://127.0.0.1:3000/api/health && " +
 		"curl -fsS --max-time 3 -o /dev/null http://127.0.0.1:9090/-/ready && " +
 		"curl -fsS --max-time 3 -o /dev/null http://127.0.0.1:9093/-/ready && " +
 		`curl -fsS --max-time 3 http://127.0.0.1:9090/api/v1/rules | grep -qE '"name"[[:space:]]*:[[:space:]]*"infrastructure"'`
-	out, _, _, err := v.ssh.RunCommand(ctx, v.cfg.Nodes.Monitor.IP, cmd)
+
+	var (
+		out      string
+		errOut   string
+		exitCode int
+		attempts int
+	)
+	err := retry.DoContext(ctx, grafanaReadyRetry, func(attemptCtx context.Context) error {
+		attempts++
+		var runErr error
+		out, errOut, exitCode, runErr = v.ssh.RunCommand(attemptCtx, v.cfg.Nodes.Monitor.IP, cmd)
+		if runErr != nil {
+			return runErr
+		}
+		if exitCode != 0 {
+			return fmt.Errorf("readiness command exited %d", exitCode)
+		}
+		return nil
+	})
+
 	pass := err == nil && serviceStatesActive(out)
 	details := ""
 	if pass {
 		details = "services active, Grafana health OK, Prometheus and Alertmanager ready, alert rules loaded"
+	} else {
+		// Keep the failed probe's output: an empty detail was all the nightly
+		// 48074019267 report had to explain the failure.
+		details = fmt.Sprintf("readiness check failed after %d attempt(s)", attempts)
+		if err != nil {
+			details += ": " + err.Error()
+		}
+		if msg := strings.TrimSpace(errOut); msg != "" {
+			details += "; stderr: " + msg
+		}
+		if msg := strings.TrimSpace(out); msg != "" {
+			details += "; output: " + msg
+		}
 	}
 	return CheckResult{"Phase 05", "Prometheus & Grafana", pass, details}
 }

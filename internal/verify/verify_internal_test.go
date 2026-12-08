@@ -266,6 +266,8 @@ func TestPhase05ChecksHTTPReadinessAndLoadedRules(t *testing.T) {
 }
 
 func TestPhase05FailsWhenAListenerIsNotReady(t *testing.T) {
+	fastGrafanaReadyRetry(t)
+
 	cfg := &config.Config{Nodes: config.NodesConfig{
 		Monitor: config.NodeDetail{Name: "internal-monitor", IP: "192.168.10.20"},
 	}}
@@ -276,12 +278,18 @@ func TestPhase05FailsWhenAListenerIsNotReady(t *testing.T) {
 	}
 	v := &Verifier{cfg: cfg, ssh: fake}
 
-	if res := v.phase05(t.Context()); res.Pass {
+	res := v.phase05(t.Context())
+	if res.Pass {
 		t.Fatalf("phase05() = %+v, want a failure when a listener is not ready", res)
+	}
+	if !strings.Contains(res.Details, "readiness check failed") || !strings.Contains(res.Details, "exit status 7") {
+		t.Errorf("phase05() details = %q, want the failed probes preserved", res.Details)
 	}
 }
 
 func TestPhase05FailsWhenAUnitIsInactive(t *testing.T) {
+	fastGrafanaReadyRetry(t)
+
 	cfg := &config.Config{Nodes: config.NodesConfig{
 		Monitor: config.NodeDetail{Name: "internal-monitor", IP: "192.168.10.20"},
 	}}
