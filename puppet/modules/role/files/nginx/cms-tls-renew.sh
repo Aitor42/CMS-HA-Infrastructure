@@ -49,7 +49,7 @@ if [ ! -f "$CERT" ] || [ ! -f "$KEY" ]; then
   exit 0
 fi
 
-if ! openssl x509 -in "$CERT" -noout -issuer 2>/dev/null | grep -Fq -- "$CA_NAME"; then
+if ! grep -Fq -- "$CA_NAME" < <(openssl x509 -in "$CERT" -noout -issuer 2>/dev/null); then
   log "certificate was not issued by '$CA_NAME' (self-signed bootstrap); run the PKI phase"
   exit 0
 fi
@@ -62,7 +62,7 @@ echo "$out"
 
 # step exits 0 when the certificate is not due, so the "not renewed" check must
 # come first: otherwise the timer would log a renewal that never happened.
-if echo "$out" | grep -qi "not renewed"; then
+if grep -qi "not renewed" <<< "$out"; then
   log "certificate not due for renewal yet"
   exit 0
 fi

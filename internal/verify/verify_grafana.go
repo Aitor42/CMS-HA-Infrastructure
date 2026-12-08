@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/Aitor42/CMS-HA-Infrastructure/internal/dashboards"
+	"github.com/Aitor42/CMS-HA-Infrastructure/internal/retry"
 )
 
 func (v *Verifier) checkGrafanaProvisioning(ctx context.Context, monitorIP string) e2eOutcome {
@@ -302,29 +303,47 @@ func panelQueries(p dashboards.Panel) string {
 	return strings.Join(exprs, "\n")
 }
 
-// grafanaGET performs an authenticated GET against the monitor's Grafana.
+// grafanaGET performs an authenticated GET against the monitor's Grafana,
+// retrying the transient 5xx Grafana answers while its SQLite database is held
+// by the startup provisioning/indexing work. Non-5xx answers (notably 401) are
+// returned immediately so a bad credential is not hidden behind a retry.
 func grafanaGET(ctx context.Context, monitorIP, path, password string) (int, []byte, error) {
-	reqCtx, cancel := context.WithTimeout(ctx, functionalTimeout)
-	defer cancel()
-
 	base := "http://" + net.JoinHostPort(monitorIP, "3000")
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, base+path, nil)
-	if err != nil {
-		return 0, nil, err
-	}
-	req.SetBasicAuth("admin", password)
 
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return 0, nil, err
-	}
-	defer resp.Body.Close()
+	var (
+		status int
+		body   []byte
+	)
+	err := retry.DoContext(ctx, grafanaReadyRetry, func(attemptCtx context.Context) error {
+		reqCtx, cancel := context.WithTimeout(attemptCtx, functionalTimeout)
+		defer cancel()
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, base+path, nil)
+		if err != nil {
+			return err
+		}
+		req.SetBasicAuth("admin", password)
+
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+
+		body, err = io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+		status = resp.StatusCode
+		if err != nil {
+			return err
+		}
+		if status >= http.StatusInternalServerError {
+			return fmt.Errorf("grafana returned HTTP %d: %s", status, strings.TrimSpace(string(body)))
+		}
+		return nil
+	})
 	if err != nil {
-		return resp.StatusCode, nil, err
+		return status, body, err
 	}
-	return resp.StatusCode, body, nil
+	return status, body, nil
 }
 
 // httpGetLocation performs a GET and returns the response's status and Location

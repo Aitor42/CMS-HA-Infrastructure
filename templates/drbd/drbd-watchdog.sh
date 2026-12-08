@@ -97,7 +97,7 @@ withdraw_storage() {
 get_peer_ip() {
   local peer=""
   for ip in $(grep -oP "address \K[0-9.]+" /etc/drbd.d/cms_data.res 2>/dev/null); do
-    if ! ip -4 addr show | grep -q "$ip"; then
+    if ! grep -q "$ip" < <(ip -4 addr show); then
       peer="$ip"
       break
     fi
