@@ -28,7 +28,7 @@ mkdir -p "${OUT_DIR}" 2>/dev/null || exit 0
 
 state="backup"
 present=0
-if command -v ip >/dev/null 2>&1 && ip -4 addr show 2>/dev/null | grep -qw "${VIP}"; then
+if command -v ip >/dev/null 2>&1 && grep -qw "${VIP}" < <(ip -4 addr show 2>/dev/null); then
   state="master"
   present=1
 fi
