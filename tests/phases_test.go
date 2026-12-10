@@ -124,7 +124,7 @@ func TestPhases_TrafficGenerator(t *testing.T) {
 	if err != nil {
 		t.Fatalf("embedded k6 script missing: %v", err)
 	}
-	for _, want := range []string{"export const options", "thresholds", "http_req_duration", "wp-login.php"} {
+	for _, want := range []string{"export const options", "thresholds", "http_req_duration", "wp-login.php", "console.error", "MAX_LOGGED_ERRORS"} {
 		if !strings.Contains(string(script), want) {
 			t.Errorf("k6 script missing %q", want)
 		}

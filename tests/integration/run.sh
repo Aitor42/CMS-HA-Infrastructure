@@ -22,6 +22,9 @@
 #                     Set by workflows that provision (Step 1/2) beforehand.
 #                     It also starts the deploy at 03-repair-ssh, because the
 #                     provisioning steps already ran Cobbler and registration.
+#   SKIP_BUILD       1 = reuse an existing executable ./cms-ha instead of
+#                     rebuilding (preserves the binary hash built during
+#                     provisioning; falls back to `make build` if missing).
 #   TRAFFIC_DURATION seconds of k6 load with --with-traffic (default: 45)
 #   TRAFFIC_VUS      k6 virtual users with --with-traffic    (default: 3)
 # ---------------------------------------------------------------------------
@@ -35,6 +38,7 @@ STATE_FILE="${STATE_FILE:-deploy.state}"
 ARTIFACTS_DIR="${ARTIFACTS_DIR:-integration-artifacts}"
 TIMINGS_FILE="${TIMINGS_FILE:-$ARTIFACTS_DIR/timings.json}"
 SKIP_VM_CREATE="${SKIP_VM_CREATE:-0}"
+SKIP_BUILD="${SKIP_BUILD:-0}"
 TRAFFIC_DURATION="${TRAFFIC_DURATION:-45}"
 TRAFFIC_VUS="${TRAFFIC_VUS:-3}"
 
@@ -46,7 +50,7 @@ WITH_DRILLS=0
 DRY_RUN=0
 
 usage() {
-  sed -n '2,27p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '2,30p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 while [ $# -gt 0 ]; do
@@ -141,6 +145,8 @@ if [ "$RESUME" -eq 1 ]; then
     exit 1
   fi
   log "Reusing the original cms-ha executable for checkpoint compatibility"
+elif [ "$SKIP_BUILD" = "1" ] && [ -x ./cms-ha ]; then
+  log "Reusing prebuilt ./cms-ha executable (SKIP_BUILD=1)"
 else
   log "Building cms-ha"
   make build
