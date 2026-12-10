@@ -97,6 +97,20 @@ func TestK3sServerInstallSkipsBlockingStart(t *testing.T) {
 	}
 }
 
+func TestK3sServerDisableArgsMatchDisabledAddons(t *testing.T) {
+	for _, want := range []string{
+		"--disable traefik",
+		"--disable servicelb",
+		"--disable local-storage",
+		"--disable metrics-server",
+		"--disable-helm-controller",
+	} {
+		if !strings.Contains(k3sServerDisableArgs, want) {
+			t.Errorf("k3sServerDisableArgs = %q, missing %q", k3sServerDisableArgs, want)
+		}
+	}
+}
+
 func TestK3sAgentInstallSkipsBlockingStart(t *testing.T) {
 	cmd := k3sInstallCommand(flannelIfaceArg, "K3S_TOKEN_FILE=/root/.k3s-join-token ", true)
 	if !strings.Contains(cmd, "INSTALL_K3S_SKIP_START=true") {
