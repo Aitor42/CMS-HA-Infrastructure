@@ -446,3 +446,38 @@ printf '%s\n' '{"summary":{"valid":` + valid + `,"invalid":` + invalid + `,"erro
 		})
 	}
 }
+
+func TestCISafetyHostedBuildAndDiagnostics(t *testing.T) {
+	hosted := ciSafetyLoad(t, "integration-hosted.yml")
+	var installRun, diagRun string
+	var runEnv map[string]string
+	for _, step := range hosted.Jobs["integration"].Steps {
+		switch step.Name {
+		case "Install the hypervisor stack":
+			installRun = step.Run
+		case "Run the integration test (deploy + verify + traffic + drills + failover)":
+			runEnv = step.Env
+		case "Collect diagnostics":
+			diagRun = step.Run
+		}
+	}
+	if strings.Count(installRun, "apt-get \"${APT_OPTS[@]}\" install") != 1 {
+		t.Error("hypervisor stack step should install cpu-checker in a single apt-get install call")
+	}
+	if !strings.Contains(installRun, "cpu-checker") {
+		t.Error("hypervisor stack step must still install cpu-checker")
+	}
+	if runEnv["SKIP_BUILD"] != "1" {
+		t.Errorf("integration test step SKIP_BUILD = %q, want \"1\"", runEnv["SKIP_BUILD"])
+	}
+	for _, want := range []string{
+		"192.168.20.104",
+		"192.168.20.102",
+		"/var/log/nginx/error.log",
+		"/var/log/apache2/error.log",
+	} {
+		if !strings.Contains(diagRun, want) {
+			t.Errorf("Collect diagnostics step missing %q", want)
+		}
+	}
+}
