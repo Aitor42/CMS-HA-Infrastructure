@@ -109,6 +109,8 @@ func TestReliabilityIntegrationRequiresAllScenarios(t *testing.T) {
 		`test failover --require-all`,
 		`--results-file "$ARTIFACTS_DIR/failover.json"`,
 		`set -euo pipefail`,
+		`SKIP_BUILD="${SKIP_BUILD:-0}"`,
+		`if [ "$SKIP_BUILD" = "1" ] && [ -x ./cms-ha ]`,
 	} {
 		if !strings.Contains(script, want) {
 			t.Errorf("integration acceptance is missing %q", want)

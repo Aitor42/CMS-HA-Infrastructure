@@ -59,18 +59,35 @@ export const options = {
   },
 };
 
+const MAX_LOGGED_ERRORS = 20;
+let loggedErrors = 0;
+
 function pick(paths) {
   return paths[Math.floor(Math.random() * paths.length)];
+}
+
+function logFailure(kind, path, res) {
+  if (loggedErrors >= MAX_LOGGED_ERRORS) {
+    return;
+  }
+  loggedErrors++;
+  console.error(
+    `cms-smoke failure kind=${kind} path=${path} status=${res.status} error_code=${res.error_code || 0} error=${res.error || 'none'}`,
+  );
 }
 
 export default function () {
   group('browse', function () {
     for (let i = 0; i < 5; i++) {
-      const res = http.get(`${BASE_URL}${pick(BROWSE_PATHS)}`, {
+      const path = pick(BROWSE_PATHS);
+      const res = http.get(`${BASE_URL}${path}`, {
         headers: { Host: VHOST },
         tags: { kind: 'browse' },
       });
       const ok = check(res, { 'browse status < 400': (r) => r.status < 400 });
+      if (!ok) {
+        logFailure('browse', path, res);
+      }
       errorRate.add(!ok, { kind: 'browse' });
       latency.add(res.timings.duration, { kind: 'browse' });
       sleep(0.2 + Math.random() * 0.5);
@@ -78,14 +95,18 @@ export default function () {
   });
 
   group('login', function () {
+    const path = '/wp-login.php';
     const res = http.post(
-      `${BASE_URL}/wp-login.php`,
+      `${BASE_URL}${path}`,
       { log: 'admin', pwd: 'password' },
       { headers: { Host: VHOST, 'Content-Type': 'application/x-www-form-urlencoded' }, tags: { kind: 'login' } },
     );
     // A wrong password still yields a well-formed 200 page; only transport or
     // server errors count as failures.
     const ok = check(res, { 'login status < 400': (r) => r.status < 400 });
+    if (!ok) {
+      logFailure('login', path, res);
+    }
     errorRate.add(!ok, { kind: 'login' });
     latency.add(res.timings.duration, { kind: 'login' });
   });
