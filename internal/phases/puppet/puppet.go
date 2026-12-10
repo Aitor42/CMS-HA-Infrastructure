@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/Aitor42/CMS-HA-Infrastructure/internal/config"
 	"github.com/Aitor42/CMS-HA-Infrastructure/internal/logging"
@@ -16,7 +17,17 @@ import (
 	"github.com/Aitor42/CMS-HA-Infrastructure/internal/ssh"
 )
 
-const defaultJumpstartFQDN = "jumpstart.internal.local"
+const (
+	defaultJumpstartFQDN = "jumpstart.internal.local"
+
+	// aptInstallOpts bounds lock waits and transient network glitches across
+	// apt-get invocations so unattended-upgrades or brief mirror hiccups do
+	// not fail the phase on the first attempt.
+	aptInstallOpts = "-o DPkg::Lock::Timeout=120 -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30"
+	aptMaxAttempts = 3
+)
+
+var aptRetryInterval = 5 * time.Second
 
 // Phase installs the Puppet server and converges every node.
 type Phase struct {
@@ -194,45 +205,76 @@ func (p *Phase) installRuntimeSecretFiles(ctx context.Context) error {
 	return nil
 }
 
-// installServerAndAgents installs the Puppet server and every client agent
-// concurrently. Agent installation only writes the package and puppet.conf, so
-// it does not depend on a running server; overlapping the two saves the whole
-// server install (apt, service start and CA bootstrap) from the deploy time.
-// Both errors are reported, but the server error wins because a missing server
-// makes the later catalog fail for every node.
+// installServerAndAgents installs the Puppet server on jumpstart first, then
+// installs client agents with bounded concurrency. Overlapping all 13 APT
+// streams through the single-vCPU router saved no time in hosted runs while
+// amplifying transient APT failures; sequential server -> bounded agents keeps
+// contention under control.
 func (p *Phase) installServerAndAgents(ctx context.Context, jumpstartIP string, nodes []config.NodeSpec) error {
-	var wg sync.WaitGroup
-	var serverErr, agentsErr error
-
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		if err := p.installPuppetServer(ctx, jumpstartIP); err != nil {
-			serverErr = fmt.Errorf("install puppet server: %w", err)
-		}
-	}()
-	go func() {
-		defer wg.Done()
-		if err := p.installAgents(ctx, nodes); err != nil {
-			agentsErr = fmt.Errorf("install puppet agents: %w", err)
-		}
-	}()
-	wg.Wait()
-
-	if serverErr != nil {
-		return serverErr
+	if err := p.installPuppetServer(ctx, jumpstartIP); err != nil {
+		return fmt.Errorf("install puppet server: %w", err)
 	}
-	return agentsErr
+	if err := p.installAgents(ctx, nodes); err != nil {
+		return fmt.Errorf("install puppet agents: %w", err)
+	}
+	return nil
+}
+
+// isTransientAptFailure reports whether an install failure is likely caused by
+// a transient dpkg/apt lock or repository mirror glitch (exit 100 or transport
+// failure) worth retrying.
+func isTransientAptFailure(code int, stderr string) bool {
+	if code == 100 || code < 0 {
+		return true
+	}
+	lower := strings.ToLower(stderr)
+	for _, marker := range []string{
+		"could not get lock",
+		"unable to acquire the dpkg",
+		"temporary failure resolving",
+		"failed to fetch",
+	} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// runWithAptRetry runs a remote APT install script with bounded retries on
+// transient APT failures (e.g. exit 100), stopping immediately on permanent
+// errors or context cancellation.
+func (p *Phase) runWithAptRetry(ctx context.Context, host, label, cmd string) (string, string, int, error) {
+	var stdout, stderr string
+	var code int
+	var err error
+	for attempt := 1; attempt <= aptMaxAttempts; attempt++ {
+		stdout, stderr, code, err = p.pool.RunCommand(ctx, host, cmd)
+		if err == nil && code == 0 {
+			return stdout, stderr, 0, nil
+		}
+		if attempt == aptMaxAttempts || !isTransientAptFailure(code, stderr) {
+			return stdout, stderr, code, err
+		}
+		logging.Warn("%s on %s failed transiently (attempt %d/%d, exit %d); retrying...", label, host, attempt, aptMaxAttempts, code)
+		select {
+		case <-ctx.Done():
+			return stdout, stderr, code, ctx.Err()
+		case <-time.After(aptRetryInterval):
+		}
+	}
+	return stdout, stderr, code, err
 }
 
 func (p *Phase) installPuppetServer(ctx context.Context, jumpstartIP string) error {
 	if err := p.pool.WaitForAptLock(ctx, jumpstartIP); err != nil {
 		return fmt.Errorf("wait for apt lock on jumpstart: %w", err)
 	}
-	cmd := `
+	cmd := fmt.Sprintf(`
 		set -euo pipefail
 		shopt -s nullglob
 		export DEBIAN_FRONTEND=noninteractive
+		APT_OPTS=(%s)
 
 		# Ensure puppet user and group exist
 		id -u puppet >/dev/null 2>&1 || adduser --system --group --home /var/lib/puppet --shell /bin/false puppet
@@ -240,14 +282,16 @@ func (p *Phase) installPuppetServer(ctx context.Context, jumpstartIP string) err
 
 		# Setup official Puppet 8 repository if not present
 		if ! dpkg -s puppet8-release >/dev/null 2>&1; then
-			wget --timeout=30 --tries=3 -q https://apt.puppet.com/puppet8-release-noble.deb -O /tmp/puppet8-release-noble.deb
-			dpkg -i /tmp/puppet8-release-noble.deb || true
-			apt-get update
+			wget --timeout=30 --tries=5 --waitretry=5 --retry-connrefused -q https://apt.puppet.com/puppet8-release-noble.deb -O /tmp/puppet8-release-noble.deb
+			dpkg -i /tmp/puppet8-release-noble.deb
 		fi
 
-		# Install puppet-agent and puppetserver
-		dpkg -s puppet-agent >/dev/null 2>&1 || apt-get install -y puppet-agent
-		dpkg -s puppetserver >/dev/null 2>&1 || apt-get install -y puppetserver
+		# Always refresh APT indexes when either target package is missing so a
+		# retry after a partial repo install does not skip apt-get update.
+		if ! dpkg -s puppet-agent >/dev/null 2>&1 || ! dpkg -s puppetserver >/dev/null 2>&1; then
+			apt-get "${APT_OPTS[@]}" update
+			apt-get "${APT_OPTS[@]}" install -y puppet-agent puppetserver
+		fi
 
 		ln -sf /opt/puppetlabs/bin/puppet /usr/local/bin/puppet
 
@@ -291,10 +335,11 @@ func (p *Phase) installPuppetServer(ctx context.Context, jumpstartIP string) err
 			sleep 5
 		done
 		exit 1
-	`
-	_, _, code, err := p.pool.RunCommand(ctx, jumpstartIP, cmd)
+	`, aptInstallOpts)
+	stdout, stderr, code, err := p.runWithAptRetry(ctx, jumpstartIP, "puppet server install", cmd)
 	if err != nil || code != 0 {
-		return fmt.Errorf("failed puppet server install on jumpstart (exit %d): %v", code, err)
+		return fmt.Errorf("failed puppet server install on jumpstart (exit %d): %v\nSTDOUT: %s\nSTDERR: %s",
+			code, err, logging.Tail(stdout, 20), logging.Tail(stderr, 20))
 	}
 	return nil
 }
@@ -464,28 +509,40 @@ func certnameForSpec(n config.NodeSpec) string {
 }
 
 func (p *Phase) installAgents(ctx context.Context, nodes []config.NodeSpec) error {
+	if len(nodes) == 0 {
+		return nil
+	}
 	jumpstartIP := p.cfg.Nodes.Jumpstart.IP
 	server := p.jumpstartServerName()
-	tasks := make(map[string]func(ctx context.Context, pool ssh.Executor) error)
+	concurrency, _ := p.catalogConcurrency()
+	if concurrency > len(nodes) {
+		concurrency = len(nodes)
+	}
 
-	for _, n := range nodes {
-		nodeSpec := n
+	jobs := make(chan config.NodeSpec)
+	var mu sync.Mutex
+	var errs []string
+	var wg sync.WaitGroup
+
+	installOne := func(nodeSpec config.NodeSpec) {
 		// The generated classifier keys nodes by FQDN and falls back to the
 		// short name. The agent's certname must use the same value or an
 		// FQDN-less node is classified as role::base (or fails to start with
 		// an empty certname).
 		certname := certnameForSpec(nodeSpec)
-		tasks[nodeSpec.IP] = func(ctx context.Context, pool ssh.Executor) error {
-			cmd := fmt.Sprintf(`
+		cmd := fmt.Sprintf(`
 				set -euo pipefail
 				export DEBIAN_FRONTEND=noninteractive
+				APT_OPTS=(%s)
 				%s
 				if ! dpkg -s puppet8-release >/dev/null 2>&1; then
-					wget --timeout=30 --tries=3 -q https://apt.puppet.com/puppet8-release-noble.deb -O /tmp/puppet8-release-noble.deb
-					dpkg -i /tmp/puppet8-release-noble.deb || true
-					apt-get update
+					wget --timeout=30 --tries=5 --waitretry=5 --retry-connrefused -q https://apt.puppet.com/puppet8-release-noble.deb -O /tmp/puppet8-release-noble.deb
+					dpkg -i /tmp/puppet8-release-noble.deb
 				fi
-				dpkg -s puppet-agent >/dev/null 2>&1 || apt-get install -o Dpkg::Options::="--force-confold" -o Dpkg::Options::="--force-confdef" -y puppet-agent
+				if ! dpkg -s puppet-agent >/dev/null 2>&1; then
+					apt-get "${APT_OPTS[@]}" update
+					apt-get "${APT_OPTS[@]}" install -o Dpkg::Options::="--force-confold" -o Dpkg::Options::="--force-confdef" -y puppet-agent
+				fi
 
 				ln -sf /opt/puppetlabs/bin/puppet /usr/local/bin/puppet
 				grep -q "%s" /etc/hosts || echo "%s %s jumpstart puppet" >> /etc/hosts
@@ -500,28 +557,37 @@ certname = %s
 EOF_PUPPET
 
 				systemctl enable puppet
-			`, ssh.AptLockWaitSnippet, server, jumpstartIP, server, server, certname)
+			`, aptInstallOpts, ssh.AptLockWaitSnippet, server, jumpstartIP, server, server, certname)
 
-			_, stderr, code, err := pool.RunCommand(ctx, nodeSpec.IP, cmd)
-			if err != nil || code != 0 {
-				msg := strings.TrimSpace(stderr)
-				if msg == "" {
-					msg = "(no stderr)"
-				}
-				return fmt.Errorf("exit code %d: %s: %w", code, msg, err)
+		_, stderr, code, err := p.runWithAptRetry(ctx, nodeSpec.IP, "puppet agent install", cmd)
+		if err != nil || code != 0 {
+			msg := strings.TrimSpace(logging.Tail(stderr, 20))
+			if msg == "" {
+				msg = "(no stderr)"
 			}
-			return nil
+			mu.Lock()
+			errs = append(errs, fmt.Sprintf("%s: exit code %d: %s: %v", nodeSpec.IP, code, msg, err))
+			mu.Unlock()
 		}
 	}
 
-	results := p.pool.RunParallelFunc(ctx, tasks)
-	var errs []string
-	for _, res := range results {
-		if res.Err != nil {
-			errs = append(errs, fmt.Sprintf("%s: %v", res.Host, res.Err))
-		}
+	for i := 0; i < concurrency; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for spec := range jobs {
+				installOne(spec)
+			}
+		}()
 	}
+	for _, n := range nodes {
+		jobs <- n
+	}
+	close(jobs)
+	wg.Wait()
+
 	if len(errs) > 0 {
+		sort.Strings(errs)
 		return fmt.Errorf("failed to install agents on some nodes:\n%s", strings.Join(errs, "\n"))
 	}
 	return nil
