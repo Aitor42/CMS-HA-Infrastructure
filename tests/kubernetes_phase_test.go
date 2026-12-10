@@ -76,6 +76,24 @@ func TestKubernetesPhaseRun(t *testing.T) {
 			t.Errorf("%s did not join as a server", ip)
 		}
 	}
+	// Every control-plane server must pass the exact same --disable flags so
+	// no joining master deploys unused bundled add-ons on the 1 GiB nodes.
+	for _, ip := range []string{master1, "192.168.10.12", "192.168.10.13"} {
+		for _, want := range []string{
+			"--disable traefik",
+			"--disable servicelb",
+			"--disable local-storage",
+			"--disable metrics-server",
+			"--disable-helm-controller",
+		} {
+			if !hasCommand(fake.Commands, ip, want) {
+				t.Errorf("master %s install missing %q", ip, want)
+			}
+		}
+	}
+	if hasCommand(fake.Commands, "192.168.10.21", "--disable") {
+		t.Error("worker agent install must not pass server-only --disable flags")
+	}
 	if !hasCommand(fake.Commands, "192.168.10.21", "K3S_URL=https://192.168.10.11:6443") {
 		t.Error("worker did not join as an agent")
 	}

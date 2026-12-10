@@ -57,6 +57,14 @@ curl -fsSL --connect-timeout 15 --max-time 60 --retry 3 --retry-delay 2 https://
 `, url, k3sSHA256, installEnv, skip, execArgs)
 }
 
+// k3sServerDisableArgs turns off the bundled K3s components this topology does
+// not use: ingress is handled by the NGINX + keepalived LBs, MariaDB is exposed
+// over NodePort 30306, storage uses manual DRBD hostPath PVs, and Prometheus
+// scrapes kubelet/apiserver/etcd directly. Every control-plane server must pass
+// the same flags so a joining master does not reconcile these add-ons onto the
+// 1 GiB control-plane nodes.
+const k3sServerDisableArgs = "--disable traefik --disable servicelb --disable local-storage --disable metrics-server --disable-helm-controller"
+
 // flannelIfaceArg selects the interface that owns the node's internal address
 // at runtime. The NIC name depends on the guest's PCI order and on how many
 // networks initvms attached, so a hardcoded enp1s0 silently pointed Flannel at
@@ -153,7 +161,7 @@ func (p *Phase) bootstrapControlPlane(ctx context.Context, master1 config.NodeDe
 	// Start the server with --no-block too: the upstream unit is Type=notify
 	// with TimeoutStartSec=0, so a server that cannot start would otherwise
 	// hang systemctl forever. The API wait below is the bounded readiness gate.
-	initCmd := flannelInterfaceScript(master1.IP) + "\n" + k3sInstallCommand(fmt.Sprintf("server --cluster-init --secrets-encryption --etcd-expose-metrics --node-external-ip %s %s", master1.IP, flannelIfaceArg), "", true) + "systemctl daemon-reload\nsystemctl start k3s --no-block\n"
+	initCmd := flannelInterfaceScript(master1.IP) + "\n" + k3sInstallCommand(fmt.Sprintf("server --cluster-init --secrets-encryption --etcd-expose-metrics %s --node-external-ip %s %s", k3sServerDisableArgs, master1.IP, flannelIfaceArg), "", true) + "systemctl daemon-reload\nsystemctl start k3s --no-block\n"
 	if err := runChecked(ctx, p.pool, master1.IP, initCmd, "install K3s on master1"); err != nil {
 		return err
 	}
@@ -221,7 +229,7 @@ func (p *Phase) joinControlPlane(ctx context.Context, master1 config.NodeDetail)
 		m := m
 		serverJoinTasks[m.IP] = func(ctx context.Context, pool ssh.Executor) error {
 			logging.Info("Installing K3s on %s (server join)...", m.Name)
-			joinCmd := flannelInterfaceScript(m.IP) + "\n" + k3sInstallCommand(fmt.Sprintf("server --server https://%s:6443 --token-file %s --secrets-encryption --etcd-expose-metrics --node-external-ip %s %s", master1.IP, joinTokenPath, m.IP, flannelIfaceArg), "", true) + "systemctl daemon-reload\nsystemctl start k3s --no-block\n"
+			joinCmd := flannelInterfaceScript(m.IP) + "\n" + k3sInstallCommand(fmt.Sprintf("server --server https://%s:6443 --token-file %s --secrets-encryption --etcd-expose-metrics %s --node-external-ip %s %s", master1.IP, joinTokenPath, k3sServerDisableArgs, m.IP, flannelIfaceArg), "", true) + "systemctl daemon-reload\nsystemctl start k3s --no-block\n"
 			return runChecked(ctx, pool, m.IP, joinCmd, "join K3s "+m.Name)
 		}
 	}
