@@ -38,7 +38,7 @@ In a virtualised environment, device firmware selection is critical for compatib
 | **Puppet Agent** | Puppet 8 repository; package revision not pinned | Local configuration enforcement client | OpenSSL, libc6 | [Puppet Agent](https://www.puppet.com/) | All nodes (incl. router) |
 | **Nginx** | Ubuntu APT package (not pinned) | Reverse proxy and load balancer | OpenSSL 3.0.x, zlib, pcre2 | [Nginx News](https://nginx.org/) | `main-lb1`, `main-lb2` |
 | **keepalived** | Ubuntu APT package (not pinned) | VRRP failover for the shared LB VIP (192.168.20.100) | libc6, iproute2 | [keepalived.org](https://keepalived.org/) | `main-lb1`, `main-lb2` |
-| **K3s** | v1.37.2+k3s1 | Lightweight high-availability Kubernetes cluster | Containerd, Flannel CNI, Traefik, embedded etcd | [K3s Official](https://k3s.io/) | `master1/2/3`, `worker1/2` |
+| **K3s** | v1.37.2+k3s1 | Lightweight high-availability Kubernetes cluster | Containerd, Flannel CNI, CoreDNS, embedded etcd | [K3s Official](https://k3s.io/) | `master1/2/3`, `worker1/2` |
 | **etcd** | Embedded in the pinned K3s release (not independently pinned) | Distributed key-value store providing the control-plane quorum (3 members tolerate 1 failure) | Bundled with K3s (no separate install) | [etcd.io](https://etcd.io/) | `master1/2/3` |
 | **MariaDB** | `10.11` image pinned by digest (see § 5) | CMS relational database (K3s StatefulSet) | DRBD volume, libc6 | [MariaDB Foundation](https://mariadb.org/) | K3s cluster (replicated) |
 | **WordPress** | `latest.tar.gz` at bootstrap (not version-pinned) | Content Management System (CMS) | PHP 8.3, Apache2, MySQL/MariaDB | [WordPress.org](https://wordpress.org/) | `main-cms1`, `main-cms2` |
