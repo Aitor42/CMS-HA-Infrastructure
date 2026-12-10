@@ -19,8 +19,13 @@
 #     15 GiB host, and installed batches stay shut off until the end. The
 #     workflow still adds a zram swap device so a batch that dips past the
 #     limit is compressed in RAM instead of thrashing the disk.
-#     `ram_final_mb` — what each node actually runs on, k3s included — is the
-#     same as in `config.yaml` and is never touched.
+#   * `ram_final_mb` is rebalanced within the same ~12.75 GiB guest budget
+#     (12,928 MiB vs 13,056 MiB previously): 1,280 MiB of idle headroom is
+#     moved from lightweight single-purpose guests (`ufw-router` 768 -> 512,
+#     `internal-storage` 1024 -> 512, `main-lb1/2` 768 -> 512) to the three
+#     K3s control-plane masters (`internal-master1/2/3` 1024 -> 1408, +384 MiB
+#     each) so etcd/apiserver/MariaDB do not exhaust RAM + swap on the hosted
+#     runner.
 #   * `deploy.stagger_delay` is 0s (5s in `config.yaml`),
 #     `deploy.puppet_concurrency` is 6 (auto in `config.yaml`, which derives 4
 #     on a 4 vCPU host), `deploy.install_batch_size` is 4 (0, meaning the
@@ -87,7 +92,7 @@ nodes:
     mac_main: "52:54:00:10:02:02"
     mac_wan: "52:54:00:10:00:02"
     ram_install_mb: 3072
-    ram_final_mb: 768
+    ram_final_mb: 512
     vcpus: 1
     disk_gb: 5
   jumpstart:
@@ -104,15 +109,15 @@ nodes:
     disk_gb: 30
   # Install-time RAM is 3072 MB, Canonical's suggested minimum for the ISO
   # installer (the jumpstart installs on its own, so its 3072 MB does not
-  # compete with anyone). It only affects the installer, not the RAM the
-  # cluster runs on (`ram_final_mb`, below, is unchanged).
+  # compete with anyone). Control-plane `ram_final_mb` is raised to 1408 MB
+  # using RAM reclaimed from router/storage/LBs (see header).
   masters:
     - name: "internal-master1"
       ip: "192.168.10.11"
       fqdn: "internal-master1.internal.local"
       mac: "52:54:00:10:01:11"
       ram_install_mb: 3072
-      ram_final_mb: 1024
+      ram_final_mb: 1408
       vcpus: 1
       disk_gb: 8
       drbd_disk_gb: 3
@@ -121,7 +126,7 @@ nodes:
       fqdn: "internal-master2.internal.local"
       mac: "52:54:00:10:01:12"
       ram_install_mb: 3072
-      ram_final_mb: 1024
+      ram_final_mb: 1408
       vcpus: 1
       disk_gb: 8
       drbd_disk_gb: 3
@@ -134,7 +139,7 @@ nodes:
       fqdn: "internal-master3.internal.local"
       mac: "52:54:00:10:01:16"
       ram_install_mb: 3072
-      ram_final_mb: 1024
+      ram_final_mb: 1408
       vcpus: 1
       disk_gb: 8
   workers:
@@ -160,7 +165,7 @@ nodes:
     fqdn: "internal-storage.internal.local"
     mac: "52:54:00:10:01:15"
     ram_install_mb: 3072
-    ram_final_mb: 1024
+    ram_final_mb: 512
     vcpus: 1
     disk_gb: 8
   monitor:
@@ -178,7 +183,7 @@ nodes:
       fqdn: "main-lb1.main.local"
       mac: "52:54:00:10:02:67"
       ram_install_mb: 3072
-      ram_final_mb: 768
+      ram_final_mb: 512
       vcpus: 1
       disk_gb: 8
     - name: "main-lb2"
@@ -186,7 +191,7 @@ nodes:
       fqdn: "main-lb2.main.local"
       mac: "52:54:00:10:02:68"
       ram_install_mb: 3072
-      ram_final_mb: 768
+      ram_final_mb: 512
       vcpus: 1
       disk_gb: 8
   cms_frontends:

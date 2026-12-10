@@ -1048,3 +1048,30 @@ func TestConfig_HotdeskSpecsRespectNonSlash24Networks(t *testing.T) {
 func environmentFileBreakingPassword() string {
 	return "bad password\n" + strings.Join([]string{"GF_SECURITY_ADMIN_USER", "attacker"}, "=")
 }
+
+func TestConfig_CIRuntimeRAMRebalanceFitsHostedBudget(t *testing.T) {
+	cfg, err := config.Load(repoFile(t, "config.ci.yaml"))
+	if err != nil {
+		t.Fatalf("load config.ci.yaml: %v", err)
+	}
+	if len(cfg.Nodes.Masters) != 3 {
+		t.Fatalf("masters = %d, want 3", len(cfg.Nodes.Masters))
+	}
+	for _, m := range cfg.Nodes.Masters {
+		if m.RAMFinalMB < 1408 {
+			t.Errorf("master %s ram_final_mb = %d, want >= 1408", m.Name, m.RAMFinalMB)
+		}
+	}
+	totalMB := 0
+	for _, node := range cfg.AllNodes() {
+		if node.RAMFinalMB < 512 {
+			t.Errorf("node %s ram_final_mb = %d, want >= 512", node.Name, node.RAMFinalMB)
+		}
+		totalMB += node.RAMFinalMB
+	}
+	// Keep total guest runtime RAM at or below the previous 13056 MiB (12.75 GiB)
+	// ceiling on the 15 GiB hosted runner.
+	if totalMB > 13056 {
+		t.Errorf("total config.ci.yaml guest ram_final_mb = %d MiB, exceeds 13056 MiB budget", totalMB)
+	}
+}
