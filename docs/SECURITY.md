@@ -110,10 +110,10 @@ misconfiguration findings blocking.
 
 Dependencies are kept current: `golang.org/x/crypto` is pinned at **v0.56.0**
 or newer, which clears GO-2026-6354 / GO-2026-6355 (DoS in `x/crypto/ssh`).
-`go.mod` requires Go **1.27.4**, the first patch release that fixes
-GO-2026-6859 (HTTP/1 server crash from a `MaxBytesReader` header race in
-`net/http`). The patch level is part of the directive so `go-version-file`
-in CI and any local build use the fixed standard library.
+`go.mod` requires Go **1.27.5**, the patch release that clears GO-2026-7038,
+GO-2026-7049, GO-2026-7051 and GO-2026-7052 (`encoding/json` and `net/http`),
+on top of GO-2026-6859. The patch level is part of the directive so
+`go-version-file` in CI and any local build use the fixed standard library.
 
 ---
 
