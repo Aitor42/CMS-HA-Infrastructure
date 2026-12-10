@@ -300,6 +300,51 @@ func TestTemplates_NginxConfigCopiesAreIdentical(t *testing.T) {
 	}
 }
 
+func TestTemplates_NginxAvoidsPreforkKeepaliveMismatch(t *testing.T) {
+	// Apache frontends run mpm_prefork capped at MaxRequestWorkers 4 with a
+	// short KeepAliveTimeout. Pooling upstream keepalive connections in nginx
+	// pins prefork workers idle and races Apache's socket close (502 in ~4ms).
+	data, err := cms.TemplatesFS.ReadFile("templates/nginx/cms-lb.conf")
+	if err != nil {
+		t.Fatalf("failed to read cms-lb.conf: %v", err)
+	}
+	var activeLines []string
+	for _, line := range strings.Split(string(data), "\n") {
+		if idx := strings.Index(line, "#"); idx >= 0 {
+			line = line[:idx]
+		}
+		if trimmed := strings.TrimSpace(line); trimmed != "" {
+			activeLines = append(activeLines, trimmed)
+		}
+	}
+	content := strings.Join(activeLines, "\n")
+	for _, forbidden := range []string{
+		"keepalive ",
+		"keepalive_requests",
+		"keepalive_timeout",
+		`proxy_set_header Connection ""`,
+		"non_idempotent",
+	} {
+		if strings.Contains(content, forbidden) {
+			t.Errorf("cms-lb.conf active directives must not contain %q", forbidden)
+		}
+	}
+	for _, want := range []string{
+		"client_max_body_size 32m;",
+		"gzip on;",
+		"proxy_http_version 1.1;",
+		`proxy_set_header Connection "close";`,
+		"proxy_connect_timeout 5s;",
+		"proxy_read_timeout 60s;",
+		"proxy_next_upstream error timeout invalid_header http_502 http_503;",
+		"proxy_next_upstream_tries 2;",
+	} {
+		if !strings.Contains(content, want) {
+			t.Errorf("cms-lb.conf active directives missing expected directive %q", want)
+		}
+	}
+}
+
 // puppetStringParam returns the default of a `String $name = '...'` class
 // parameter from a Puppet manifest.
 func puppetStringParam(t *testing.T, manifest, name string) string {
