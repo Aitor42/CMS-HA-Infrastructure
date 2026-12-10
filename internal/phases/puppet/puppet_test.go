@@ -9,7 +9,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -98,48 +98,177 @@ func TestRunFirstCatalogUsesTheOrderedSchedule(t *testing.T) {
 	}
 }
 
-// TestInstallServerAndAgentsRunsConcurrently pins the overlap that keeps the
-// ~70s server install off the deploy critical path. The fake rendezvous makes
-// a sequential implementation time out instead of silently passing: the server
-// command waits for the agent command to start and vice versa.
-func TestInstallServerAndAgentsRunsConcurrently(t *testing.T) {
-	serverStarted := make(chan struct{})
-	agentStarted := make(chan struct{})
-	var serverOnce, agentOnce sync.Once
+// TestInstallServerBeforeBoundedAgents verifies that Puppet server installs
+// before client agents and that agent installs respect catalogConcurrency().
+// Overlapping all 13 APT installs over the single-vCPU router saved no time in
+// hosted runs while increasing APT contention.
+func TestInstallServerBeforeBoundedAgents(t *testing.T) {
+	t.Setenv("PUPPET_CONCURRENCY", "2")
+	var serverDone atomic.Bool
+	var inFlight atomic.Int32
+	var maxInFlight atomic.Int32
 
 	fake := &testutil.FakeExecutor{}
 	fake.RunFunc = func(_ context.Context, _, cmd string) (string, string, int, error) {
 		switch {
 		case strings.Contains(cmd, "puppetserver"):
-			serverOnce.Do(func() { close(serverStarted) })
-			select {
-			case <-agentStarted:
-			case <-time.After(2 * time.Second):
-				return "", "server command ran without an agent install in flight", 1, nil
-			}
+			time.Sleep(15 * time.Millisecond)
+			serverDone.Store(true)
 		case strings.Contains(cmd, "certname ="):
-			agentOnce.Do(func() { close(agentStarted) })
-			select {
-			case <-serverStarted:
-			case <-time.After(2 * time.Second):
-				return "", "agent install ran without the server install in flight", 1, nil
+			if !serverDone.Load() {
+				return "", "agent install started before server install finished", 1, nil
 			}
+			cur := inFlight.Add(1)
+			for {
+				prev := maxInFlight.Load()
+				if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			time.Sleep(15 * time.Millisecond)
+			inFlight.Add(-1)
 		}
 		return "", "", 0, nil
 	}
 
 	p := &Phase{cfg: puppetTestConfig(), pool: fake}
-	nodes := []config.NodeSpec{{Name: "web1", IP: "10.20.0.101", FQDN: "web1.lab.main"}}
+	nodes := []config.NodeSpec{
+		{Name: "web1", IP: "10.20.0.101", FQDN: "web1.lab.main"},
+		{Name: "web2", IP: "10.20.0.102", FQDN: "web2.lab.main"},
+		{Name: "lb1", IP: "10.20.0.103", FQDN: "lb1.lab.main"},
+		{Name: "lb2", IP: "10.20.0.104", FQDN: "lb2.lab.main"},
+	}
 	if err := p.installServerAndAgents(context.Background(), "10.10.0.10", nodes); err != nil {
 		t.Fatalf("installServerAndAgents() = %v", err)
 	}
+	if !serverDone.Load() {
+		t.Fatal("server install never ran")
+	}
+	if got := maxInFlight.Load(); got > 2 {
+		t.Fatalf("max concurrent agent installs = %d, want <= 2", got)
+	}
+}
 
-	for _, ch := range []chan struct{}{serverStarted, agentStarted} {
-		select {
-		case <-ch:
-		default:
-			t.Fatal("one of the two installs never ran")
+func TestInstallPuppetServerUsesAptResilienceAndReportsOutput(t *testing.T) {
+	prevInterval := aptRetryInterval
+	aptRetryInterval = time.Millisecond
+	t.Cleanup(func() { aptRetryInterval = prevInterval })
+
+	var capturedCmd string
+	fake := &testutil.FakeExecutor{
+		RunFunc: func(_ context.Context, _, cmd string) (string, string, int, error) {
+			capturedCmd = cmd
+			return "Reading package lists...\n", "E: Unable to acquire the dpkg frontend lock", 100, nil
+		},
+	}
+	p := &Phase{cfg: puppetTestConfig(), pool: fake}
+	err := p.installPuppetServer(context.Background(), "10.10.0.10")
+	if err == nil {
+		t.Fatal("installPuppetServer() = nil, want error")
+	}
+	for _, want := range []string{
+		"exit 100",
+		"Unable to acquire the dpkg frontend lock",
+		"Reading package lists...",
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error = %q, want %q", err.Error(), want)
 		}
+	}
+	for _, want := range []string{
+		"DPkg::Lock::Timeout=120",
+		"Acquire::Retries=3",
+		"Acquire::http::Timeout=30",
+		"Acquire::https::Timeout=30",
+		"puppet-agent puppetserver",
+	} {
+		if !strings.Contains(capturedCmd, want) {
+			t.Errorf("installPuppetServer script missing %q", want)
+		}
+	}
+	if strings.Contains(capturedCmd, "dpkg -i /tmp/puppet8-release-noble.deb || true") {
+		t.Error("installPuppetServer must not swallow dpkg -i errors with || true")
+	}
+}
+
+func TestInstallPuppetServerRetriesTransientAptExit100(t *testing.T) {
+	prevInterval := aptRetryInterval
+	aptRetryInterval = time.Millisecond
+	t.Cleanup(func() { aptRetryInterval = prevInterval })
+
+	t.Run("recovers after transient exit 100", func(t *testing.T) {
+		var attempts atomic.Int32
+		fake := &testutil.FakeExecutor{
+			RunFunc: func(_ context.Context, _, _ string) (string, string, int, error) {
+				if attempts.Add(1) == 1 {
+					return "", "E: Could not get lock /var/lib/dpkg/lock-frontend", 100, nil
+				}
+				return "", "", 0, nil
+			},
+		}
+		p := &Phase{cfg: puppetTestConfig(), pool: fake}
+		if err := p.installPuppetServer(context.Background(), "10.10.0.10"); err != nil {
+			t.Fatalf("installPuppetServer() = %v, want recovery on retry", err)
+		}
+		if got := attempts.Load(); got != 2 {
+			t.Fatalf("attempts = %d, want 2", got)
+		}
+	})
+
+	t.Run("does not retry non-transient exit code", func(t *testing.T) {
+		var attempts atomic.Int32
+		fake := &testutil.FakeExecutor{
+			RunFunc: func(_ context.Context, _, _ string) (string, string, int, error) {
+				attempts.Add(1)
+				return "", "puppetserver ca failed", 2, nil
+			},
+		}
+		p := &Phase{cfg: puppetTestConfig(), pool: fake}
+		if err := p.installPuppetServer(context.Background(), "10.10.0.10"); err == nil {
+			t.Fatal("installPuppetServer() = nil, want error")
+		}
+		if got := attempts.Load(); got != 1 {
+			t.Fatalf("attempts = %d, want 1 (no retry on exit 2)", got)
+		}
+	})
+}
+
+func TestInstallAgentsRetriesTransientAptExit100AndUsesAptOpts(t *testing.T) {
+	prevInterval := aptRetryInterval
+	aptRetryInterval = time.Millisecond
+	t.Cleanup(func() { aptRetryInterval = prevInterval })
+
+	var attempts atomic.Int32
+	var capturedCmd string
+	fake := &testutil.FakeExecutor{
+		RunFunc: func(_ context.Context, _, cmd string) (string, string, int, error) {
+			capturedCmd = cmd
+			if attempts.Add(1) == 1 {
+				return "", "E: Temporary failure resolving 'apt.puppet.com'", 100, nil
+			}
+			return "", "", 0, nil
+		},
+	}
+	p := &Phase{cfg: puppetTestConfig(), pool: fake}
+	nodes := []config.NodeSpec{{Name: "web1", IP: "10.20.0.101", FQDN: "web1.lab.main"}}
+	if err := p.installAgents(context.Background(), nodes); err != nil {
+		t.Fatalf("installAgents() = %v, want recovery on retry", err)
+	}
+	if got := attempts.Load(); got != 2 {
+		t.Fatalf("attempts = %d, want 2", got)
+	}
+	for _, want := range []string{
+		"DPkg::Lock::Timeout=120",
+		"Acquire::Retries=3",
+		"Acquire::http::Timeout=30",
+		"Acquire::https::Timeout=30",
+	} {
+		if !strings.Contains(capturedCmd, want) {
+			t.Errorf("installAgents script missing %q", want)
+		}
+	}
+	if strings.Contains(capturedCmd, "dpkg -i /tmp/puppet8-release-noble.deb || true") {
+		t.Error("installAgents must not swallow dpkg -i errors with || true")
 	}
 }
 
