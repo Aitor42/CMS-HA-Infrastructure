@@ -3,6 +3,7 @@ package config
 import (
 	"bytes"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -13,12 +14,42 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-const encPrefix = "ENC[age,"
-const encSuffix = "]"
+const (
+	encPrefix            = "ENC[age,"
+	encSuffix            = "]"
+	hybridRecipientPfx   = "age1pq1"
+	hybridIdentityPrefix = "AGE-SECRET-KEY-PQ-1"
+	anyIdentityPrefix    = "AGE-SECRET-KEY-"
+)
 
-// GenerateKey generates a new age X25519 keypair.
+// parseHybridIdentity parses a post-quantum hybrid (ML-KEM-768 + X25519) age
+// private key without ever echoing key material in errors.
+func parseHybridIdentity(raw string) (*age.HybridIdentity, error) {
+	trimmed := strings.TrimSpace(raw)
+	if !strings.HasPrefix(trimmed, hybridIdentityPrefix) {
+		return nil, errors.New("expected a post-quantum hybrid age identity (AGE-SECRET-KEY-PQ-1...)")
+	}
+	return age.ParseHybridIdentity(trimmed)
+}
+
+func parseHybridRecipient(publicKey string) (*age.HybridRecipient, error) {
+	trimmed := strings.TrimSpace(publicKey)
+	if strings.HasPrefix(trimmed, anyIdentityPrefix) {
+		return nil, errors.New("invalid public key: received a private age identity instead of a post-quantum public key (age1pq1...)")
+	}
+	if !strings.HasPrefix(trimmed, hybridRecipientPfx) {
+		return nil, errors.New("invalid public key: expected a post-quantum hybrid age recipient (age1pq1...)")
+	}
+	recipient, err := age.ParseHybridRecipient(trimmed)
+	if err != nil {
+		return nil, fmt.Errorf("invalid public key: %w", err)
+	}
+	return recipient, nil
+}
+
+// GenerateKey generates a new post-quantum hybrid (ML-KEM-768 + X25519) age keypair.
 func GenerateKey() (publicKey string, privateKey string, err error) {
-	identity, err := age.GenerateX25519Identity()
+	identity, err := age.GenerateHybridIdentity()
 	if err != nil {
 		return "", "", fmt.Errorf("failed to generate identity: %w", err)
 	}
@@ -30,13 +61,7 @@ func IsEncrypted(value string) bool {
 	return strings.HasPrefix(value, encPrefix) && strings.HasSuffix(value, encSuffix)
 }
 
-// EncryptValue encrypts a string using the provided public key.
-func EncryptValue(value, publicKey string) (string, error) {
-	recipient, err := age.ParseX25519Recipient(publicKey)
-	if err != nil {
-		return "", fmt.Errorf("invalid public key: %w", err)
-	}
-
+func encryptValueWithRecipient(value string, recipient *age.HybridRecipient) (string, error) {
 	buf := &bytes.Buffer{}
 	w, err := age.Encrypt(buf, recipient)
 	if err != nil {
@@ -51,6 +76,15 @@ func EncryptValue(value, publicKey string) (string, error) {
 
 	encoded := base64.StdEncoding.EncodeToString(buf.Bytes())
 	return encPrefix + encoded + encSuffix, nil
+}
+
+// EncryptValue encrypts a string using the provided post-quantum hybrid public key.
+func EncryptValue(value, publicKey string) (string, error) {
+	recipient, err := parseHybridRecipient(publicKey)
+	if err != nil {
+		return "", err
+	}
+	return encryptValueWithRecipient(value, recipient)
 }
 
 // decrypter decrypts age-encrypted values while reusing a single parsed
@@ -74,7 +108,7 @@ func newDecrypter(keyPath string) (*decrypter, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to read key file: %w", err)
 	}
-	identity, err := age.ParseX25519Identity(strings.TrimSpace(string(keyData)))
+	identity, err := parseHybridIdentity(string(keyData))
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse identity: %w", err)
 	}
@@ -230,6 +264,10 @@ func writeConfigRoot(target string, root *yaml.Node) error {
 
 // EncryptConfig reads the config file, encrypts sensitive fields, and writes it back.
 func EncryptConfig(configPath, publicKey string) error {
+	recipient, err := parseHybridRecipient(publicKey)
+	if err != nil {
+		return err
+	}
 	target, root, err := readConfigRoot(configPath)
 	if err != nil {
 		return err
@@ -241,7 +279,7 @@ func EncryptConfig(configPath, publicKey string) error {
 		if IsEncrypted(s) {
 			return s, nil
 		}
-		return EncryptValue(s, publicKey)
+		return encryptValueWithRecipient(s, recipient)
 	})
 	if err != nil {
 		return err
@@ -249,9 +287,10 @@ func EncryptConfig(configPath, publicKey string) error {
 	return writeConfigRoot(target, root)
 }
 
-// PublicKeyFromPrivate derives the age recipient from a private identity.
+// PublicKeyFromPrivate derives the post-quantum hybrid age recipient from a
+// private identity.
 func PublicKeyFromPrivate(privateKey string) (string, error) {
-	identity, err := age.ParseX25519Identity(strings.TrimSpace(privateKey))
+	identity, err := parseHybridIdentity(privateKey)
 	if err != nil {
 		return "", fmt.Errorf("invalid private age key: %w", err)
 	}
@@ -259,9 +298,14 @@ func PublicKeyFromPrivate(privateKey string) (string, error) {
 }
 
 // RekeyConfig decrypts every secret field with oldKeyPath and re-encrypts it
-// with newPublicKey. Plaintext secret fields are encrypted with the new key.
-// The config is written atomically only after every value decrypts correctly.
+// with newPublicKey (post-quantum hybrid). Plaintext secret fields are
+// encrypted with the new key. The config is written atomically only after
+// every value decrypts correctly.
 func RekeyConfig(configPath, oldKeyPath, newPublicKey string) error {
+	recipient, err := parseHybridRecipient(newPublicKey)
+	if err != nil {
+		return err
+	}
 	target, root, err := readConfigRoot(configPath)
 	if err != nil {
 		return err
@@ -281,7 +325,7 @@ func RekeyConfig(configPath, oldKeyPath, newPublicKey string) error {
 				return "", err
 			}
 		}
-		return EncryptValue(plain, newPublicKey)
+		return encryptValueWithRecipient(plain, recipient)
 	})
 	if err != nil {
 		return err
@@ -411,7 +455,7 @@ func ensureAgeKeyPair() (privatePath, publicKey string, err error) {
 		}
 	}
 	if readErr == nil {
-		identity, parseErr := age.ParseX25519Identity(strings.TrimSpace(string(keyData)))
+		identity, parseErr := parseHybridIdentity(string(keyData))
 		if parseErr != nil {
 			return "", "", fmt.Errorf("parse local age identity: %w", parseErr)
 		}
@@ -456,7 +500,7 @@ func ensureAgeKeyPair() (privatePath, publicKey string, err error) {
 		if readErr != nil {
 			return "", "", fmt.Errorf("read local age identity: %w", readErr)
 		}
-		identity, parseErr := age.ParseX25519Identity(strings.TrimSpace(string(keyData)))
+		identity, parseErr := parseHybridIdentity(string(keyData))
 		if parseErr != nil {
 			return "", "", fmt.Errorf("parse local age identity: %w", parseErr)
 		}
@@ -482,7 +526,7 @@ func migrateLegacyIdentity(legacyPath string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("read legacy age identity: %w", err)
 	}
-	if _, err := age.ParseX25519Identity(strings.TrimSpace(string(keyData))); err != nil {
+	if _, err := parseHybridIdentity(string(keyData)); err != nil {
 		return "", fmt.Errorf("parse legacy age identity: %w", err)
 	}
 
