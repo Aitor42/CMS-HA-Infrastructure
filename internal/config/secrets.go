@@ -18,55 +18,24 @@ const (
 	encPrefix            = "ENC[age,"
 	encSuffix            = "]"
 	hybridRecipientPfx   = "age1pq1"
-	legacyRecipientPfx   = "age1"
 	hybridIdentityPrefix = "AGE-SECRET-KEY-PQ-1"
-	legacyIdentityPrefix = "AGE-SECRET-KEY-1"
 	anyIdentityPrefix    = "AGE-SECRET-KEY-"
 )
 
-type parsedAgeIdentity struct {
-	identity    age.Identity
-	publicKey   string
-	postQuantum bool
-}
-
-// parseAgeIdentity parses a post-quantum hybrid (ML-KEM-768 + X25519) or
-// legacy X25519 age private key without ever echoing key material in errors.
-func parseAgeIdentity(raw string) (parsedAgeIdentity, error) {
+// parseHybridIdentity parses a post-quantum hybrid (ML-KEM-768 + X25519) age
+// private key without ever echoing key material in errors.
+func parseHybridIdentity(raw string) (*age.HybridIdentity, error) {
 	trimmed := strings.TrimSpace(raw)
-	switch {
-	case strings.HasPrefix(trimmed, hybridIdentityPrefix):
-		id, err := age.ParseHybridIdentity(trimmed)
-		if err != nil {
-			return parsedAgeIdentity{}, err
-		}
-		return parsedAgeIdentity{
-			identity:    id,
-			publicKey:   id.Recipient().String(),
-			postQuantum: true,
-		}, nil
-	case strings.HasPrefix(trimmed, legacyIdentityPrefix):
-		id, err := age.ParseX25519Identity(trimmed)
-		if err != nil {
-			return parsedAgeIdentity{}, err
-		}
-		return parsedAgeIdentity{
-			identity:    id,
-			publicKey:   id.Recipient().String(),
-			postQuantum: false,
-		}, nil
-	default:
-		return parsedAgeIdentity{}, errors.New("unrecognized age identity format")
+	if !strings.HasPrefix(trimmed, hybridIdentityPrefix) {
+		return nil, errors.New("expected a post-quantum hybrid age identity (AGE-SECRET-KEY-PQ-1...)")
 	}
+	return age.ParseHybridIdentity(trimmed)
 }
 
 func parseHybridRecipient(publicKey string) (*age.HybridRecipient, error) {
 	trimmed := strings.TrimSpace(publicKey)
 	if strings.HasPrefix(trimmed, anyIdentityPrefix) {
 		return nil, errors.New("invalid public key: received a private age identity instead of a post-quantum public key (age1pq1...)")
-	}
-	if strings.HasPrefix(trimmed, legacyRecipientPfx) && !strings.HasPrefix(trimmed, hybridRecipientPfx) {
-		return nil, errors.New(`invalid public key: legacy X25519 recipient is not post-quantum; run "cms-ha secrets rotate" or "cms-ha secrets generate-key" to migrate to a post-quantum hybrid key (age1pq1...)`)
 	}
 	if !strings.HasPrefix(trimmed, hybridRecipientPfx) {
 		return nil, errors.New("invalid public key: expected a post-quantum hybrid age recipient (age1pq1...)")
@@ -76,13 +45,6 @@ func parseHybridRecipient(publicKey string) (*age.HybridRecipient, error) {
 		return nil, fmt.Errorf("invalid public key: %w", err)
 	}
 	return recipient, nil
-}
-
-// ValidatePublicKey verifies that publicKey is a valid post-quantum hybrid age
-// recipient (age1pq1...).
-func ValidatePublicKey(publicKey string) error {
-	_, err := parseHybridRecipient(publicKey)
-	return err
 }
 
 // GenerateKey generates a new post-quantum hybrid (ML-KEM-768 + X25519) age keypair.
@@ -146,11 +108,11 @@ func newDecrypter(keyPath string) (*decrypter, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to read key file: %w", err)
 	}
-	parsed, err := parseAgeIdentity(string(keyData))
+	identity, err := parseHybridIdentity(string(keyData))
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse identity: %w", err)
 	}
-	return &decrypter{identity: parsed.identity}, nil
+	return &decrypter{identity: identity}, nil
 }
 
 // decrypt decrypts a single "ENC[age,...]" value (returning plaintext as-is).
@@ -325,14 +287,14 @@ func EncryptConfig(configPath, publicKey string) error {
 	return writeConfigRoot(target, root)
 }
 
-// PublicKeyFromPrivate derives the age recipient from a private identity
-// (post-quantum hybrid or legacy X25519).
+// PublicKeyFromPrivate derives the post-quantum hybrid age recipient from a
+// private identity.
 func PublicKeyFromPrivate(privateKey string) (string, error) {
-	parsed, err := parseAgeIdentity(privateKey)
+	identity, err := parseHybridIdentity(privateKey)
 	if err != nil {
 		return "", fmt.Errorf("invalid private age key: %w", err)
 	}
-	return parsed.publicKey, nil
+	return identity.Recipient().String(), nil
 }
 
 // RekeyConfig decrypts every secret field with oldKeyPath and re-encrypts it
@@ -493,14 +455,11 @@ func ensureAgeKeyPair() (privatePath, publicKey string, err error) {
 		}
 	}
 	if readErr == nil {
-		parsed, parseErr := parseAgeIdentity(string(keyData))
+		identity, parseErr := parseHybridIdentity(string(keyData))
 		if parseErr != nil {
 			return "", "", fmt.Errorf("parse local age identity: %w", parseErr)
 		}
-		if !parsed.postQuantum {
-			return "", "", fmt.Errorf("local age identity %s uses legacy pre-quantum X25519; run \"cms-ha secrets rotate\" to migrate to a post-quantum hybrid key before encrypting new secrets", privatePath)
-		}
-		publicKey = parsed.publicKey
+		publicKey = identity.Recipient().String()
 		// Only write the recipient file when it is missing: rewriting it on
 		// every run aborts the whole load over an unnecessary write failure.
 		if _, statErr := os.Stat(publicPath); os.IsNotExist(statErr) {
@@ -541,14 +500,11 @@ func ensureAgeKeyPair() (privatePath, publicKey string, err error) {
 		if readErr != nil {
 			return "", "", fmt.Errorf("read local age identity: %w", readErr)
 		}
-		parsed, parseErr := parseAgeIdentity(string(keyData))
+		identity, parseErr := parseHybridIdentity(string(keyData))
 		if parseErr != nil {
 			return "", "", fmt.Errorf("parse local age identity: %w", parseErr)
 		}
-		if !parsed.postQuantum {
-			return "", "", fmt.Errorf("local age identity %s uses legacy pre-quantum X25519; run \"cms-ha secrets rotate\" to migrate to a post-quantum hybrid key before encrypting new secrets", privatePath)
-		}
-		publicKey = parsed.publicKey
+		publicKey = identity.Recipient().String()
 	} else {
 		return "", "", fmt.Errorf("write local age identity: %w", createErr)
 	}
@@ -570,7 +526,7 @@ func migrateLegacyIdentity(legacyPath string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("read legacy age identity: %w", err)
 	}
-	if _, err := parseAgeIdentity(string(keyData)); err != nil {
+	if _, err := parseHybridIdentity(string(keyData)); err != nil {
 		return "", fmt.Errorf("parse legacy age identity: %w", err)
 	}
 

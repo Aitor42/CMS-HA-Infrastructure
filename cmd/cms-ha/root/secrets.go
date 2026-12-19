@@ -112,8 +112,7 @@ The config file is backed up first. With no --new-key, a new post-quantum
 hybrid (ML-KEM-768 + X25519) keypair is generated and installed at
 ~/.config/cms-ha/age.key (the previous key is kept as age.key.bak-<timestamp>).
 With --new-key, an existing post-quantum hybrid private key is used and the key
-files are left untouched. Existing configs encrypted with a legacy X25519 key
-can be rotated directly to a post-quantum hybrid identity.
+files are left untouched.
 
 This rotates encryption at rest, not the service passwords themselves. Rotate
 database/WordPress/CA credentials with their own procedures after rekeying.`,
@@ -154,9 +153,6 @@ database/WordPress/CA credentials with their own procedures after rekeying.`,
 				newPublic, err = config.PublicKeyFromPrivate(newPrivate)
 				if err != nil {
 					return fmt.Errorf("parse new age key: %w", err)
-				}
-				if err := config.ValidatePublicKey(newPublic); err != nil {
-					return fmt.Errorf("new age key cannot be used for encryption: %w", err)
 				}
 			}
 			if newPublic == oldPublic {
