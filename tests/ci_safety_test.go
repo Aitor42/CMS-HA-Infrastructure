@@ -22,6 +22,7 @@ type ciSafetyStep struct {
 }
 
 type ciSafetyJob struct {
+	Name  string            `yaml:"name"`
 	With  map[string]any    `yaml:"with"`
 	Uses  string            `yaml:"uses"`
 	Needs []string          `yaml:"needs"`
@@ -35,7 +36,7 @@ type ciSafetyWorkflow struct {
 	Jobs        map[string]ciSafetyJob `yaml:"jobs"`
 	Concurrency struct {
 		Group            string `yaml:"group"`
-		CancelInProgress bool   `yaml:"cancel-in-progress"`
+		CancelInProgress any    `yaml:"cancel-in-progress"`
 	} `yaml:"concurrency"`
 }
 
@@ -78,6 +79,9 @@ func ciSafetyRun(t *testing.T, dir string, env []string, command string, args ..
 func TestCISafetySummaryRequiresEveryJobSuccess(t *testing.T) {
 	workflow := ciSafetyLoad(t, "ci.yml")
 	summary := workflow.Jobs["ci-pass"]
+	if summary.Name != "CI Summary" {
+		t.Fatalf("CI Summary job name = %q, want %q (required by branch protection)", summary.Name, "CI Summary")
+	}
 	if summary.If != "always()" || len(summary.Steps) != 1 {
 		t.Fatal("CI Summary must always run its result check")
 	}
@@ -138,17 +142,39 @@ func TestCISafetyReleaseRequiresTaggedCI(t *testing.T) {
 	}
 	foundRace, foundK8s := false, false
 	for _, step := range build.Steps {
-		if step.Run == "make test" {
+		if step.Run == "make coverage-check-race" {
 			foundRace = step.Env["CGO_ENABLED"] == "1"
 		}
 	}
-	for _, step := range ci.Jobs["validate-k8s"].Steps {
+	for _, step := range ci.Jobs["lint-static"].Steps {
 		if step.Run == "make lint-k8s" {
 			foundK8s = true
 		}
 	}
 	if !foundRace || !foundK8s {
-		t.Fatal("CI must enable cgo for race tests and use the tested rendered-resource gate")
+		t.Fatal("CI must enable cgo for combined race+coverage tests in build-go and run make lint-k8s in lint-static")
+	}
+	wantJobs := []string{"build-go", "lint-static", "lint-iac", "security-scan", "ci-pass"}
+	if len(ci.Jobs) != len(wantJobs) {
+		t.Fatalf("ci.yml job count = %d, want %d (%v)", len(ci.Jobs), len(wantJobs), wantJobs)
+	}
+	for _, job := range wantJobs {
+		if _, ok := ci.Jobs[job]; !ok {
+			t.Fatalf("ci.yml missing consolidated job %q", job)
+		}
+	}
+	rawPush, err := yaml.Marshal(ci.On["push"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pushTrigger struct {
+		Branches []string `yaml:"branches"`
+	}
+	if err := yaml.Unmarshal(rawPush, &pushTrigger); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(pushTrigger.Branches, []string{"main"}) {
+		t.Fatalf("ci.yml push branches = %v, want [main]", pushTrigger.Branches)
 	}
 }
 
@@ -176,11 +202,48 @@ func TestCISafetyPXEGateBeforePublication(t *testing.T) {
 			t.Errorf("hosted workflow lost its %s trigger", event)
 		}
 	}
+	wantCancel := "${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}"
 	if !strings.HasPrefix(hosted.Concurrency.Group, "integration-hosted-") ||
 		!strings.Contains(hosted.Concurrency.Group, "${{ github.workflow }}") ||
 		!strings.Contains(hosted.Concurrency.Group, "${{ github.ref }}") ||
-		hosted.Concurrency.CancelInProgress || hosted.Concurrency.Group == release.Concurrency.Group {
-		t.Fatal("hosted concurrency must be namespaced, non-cancelling and distinct from the caller lock")
+		hosted.Concurrency.CancelInProgress != wantCancel ||
+		hosted.Concurrency.Group == release.Concurrency.Group {
+		t.Fatalf("hosted concurrency must be namespaced, distinct from caller lock, and only cancel main pushes (got cancel-in-progress=%#v)", hosted.Concurrency.CancelInProgress)
+	}
+	rawHostedPush, err := yaml.Marshal(hosted.On["push"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hostedPush struct {
+		Branches    []string `yaml:"branches"`
+		PathsIgnore []string `yaml:"paths-ignore"`
+	}
+	if err := yaml.Unmarshal(rawHostedPush, &hostedPush); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(hostedPush.Branches, []string{"main"}) {
+		t.Fatalf("hosted push branches = %v, want [main]", hostedPush.Branches)
+	}
+	for _, wantIgnore := range []string{
+		"**/*.md",
+		"docs/**",
+		".github/workflows/ci.yml",
+		".github/dependabot.yml",
+		".github/actionlint.yaml",
+		".yamllint",
+		".gitleaks.toml",
+		"LICENSE",
+	} {
+		found := false
+		for _, p := range hostedPush.PathsIgnore {
+			if p == wantIgnore {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("hosted push paths-ignore missing %q", wantIgnore)
+		}
 	}
 
 	steps := hosted.Jobs["integration"].Steps
@@ -359,6 +422,34 @@ func TestCISafetyMakeRace(t *testing.T) {
 	if err != nil {
 		t.Fatalf("make test must override inherited CGO_ENABLED=0: %v: %s", err, out)
 	}
+	awkPath, err := exec.LookPath("awk")
+	if err != nil {
+		t.Skip("awk not available")
+	}
+	trPath, err := exec.LookPath("tr")
+	if err != nil {
+		t.Skip("tr not available")
+	}
+	tools := map[string]string{
+		"go": `case "$1" in
+test)
+  test "$CGO_ENABLED" = 1 && test "$*" = 'test -race -coverpkg=./... -coverprofile=coverage.out ./...'
+  ;;
+tool)
+  printf 'total:\t(statements)\t45.0%%\n'
+  ;;
+*) exit 2 ;;
+esac`,
+		"tail": `cat`,
+		"awk":  `exec "` + awkPath + `" "$@"`,
+		"tr":   `exec "` + trPath + `" "$@"`,
+	}
+	if out, err := ciSafetyMake(t, tools, "coverage-check-race"); err != nil {
+		t.Fatalf("make coverage-check-race must run race+coverage with CGO_ENABLED=1 and pass above COVERAGE_MIN: %v: %s", err, out)
+	}
+	if out, err := ciSafetyMake(t, tools, "coverage-check-race", "COVERAGE_MIN=80.0"); err == nil {
+		t.Fatalf("make coverage-check-race must fail below COVERAGE_MIN: %s", out)
+	}
 }
 
 func TestCISafetySecurity(t *testing.T) {
@@ -448,24 +539,68 @@ printf '%s\n' '{"summary":{"valid":` + valid + `,"invalid":` + invalid + `,"erro
 }
 
 func TestCISafetyHostedBuildAndDiagnostics(t *testing.T) {
+	root := ciSafetyRoot(t)
 	hosted := ciSafetyLoad(t, "integration-hosted.yml")
-	var installRun, diagRun string
+	var installRun, isoRun, provisionRun, diagRun string
 	var runEnv map[string]string
 	for _, step := range hosted.Jobs["integration"].Steps {
 		switch step.Name {
 		case "Install the hypervisor stack":
 			installRun = step.Run
+		case "Download the Ubuntu 24.04 server ISO":
+			isoRun = step.Run
+		case "Provision the lab (jumpstart, Cobbler and client nodes)":
+			provisionRun = step.Run
 		case "Run the integration test (deploy + verify + traffic + drills + failover)":
 			runEnv = step.Env
 		case "Collect diagnostics":
 			diagRun = step.Run
 		}
 	}
-	if strings.Count(installRun, "apt-get \"${APT_OPTS[@]}\" install") != 1 {
-		t.Error("hypervisor stack step should install cpu-checker in a single apt-get install call")
+	if !strings.Contains(installRun, "tests/integration/setup-hosted-kvm.sh") {
+		t.Errorf("Install the hypervisor stack must invoke tests/integration/setup-hosted-kvm.sh, got %q", installRun)
 	}
-	if !strings.Contains(installRun, "cpu-checker") {
-		t.Error("hypervisor stack step must still install cpu-checker")
+	if !strings.Contains(isoRun, "tests/integration/download-images.sh --iso") {
+		t.Errorf("Download the Ubuntu 24.04 server ISO must invoke tests/integration/download-images.sh --iso, got %q", isoRun)
+	}
+	if !strings.Contains(provisionRun, "tests/integration/download-images.sh --cloud") {
+		t.Errorf("Provision the lab must invoke tests/integration/download-images.sh --cloud")
+	}
+	if !strings.Contains(diagRun, "tests/integration/collect-diagnostics.sh") {
+		t.Errorf("Collect diagnostics must invoke tests/integration/collect-diagnostics.sh, got %q", diagRun)
+	}
+
+	readExecScript := func(rel string) string {
+		t.Helper()
+		full := filepath.Join(root, rel)
+		info, err := os.Stat(full)
+		if err != nil {
+			t.Fatalf("missing script %s: %v", rel, err)
+		}
+		if info.Mode()&0111 == 0 {
+			t.Errorf("script %s must be executable (mode %o)", rel, info.Mode())
+		}
+		data, err := os.ReadFile(full)
+		if err != nil {
+			t.Fatalf("read %s: %v", rel, err)
+		}
+		return string(data)
+	}
+
+	setupScript := readExecScript("tests/integration/setup-hosted-kvm.sh")
+	downloadScript := readExecScript("tests/integration/download-images.sh")
+	diagScript := readExecScript("tests/integration/collect-diagnostics.sh")
+
+	if strings.Count(setupScript, "apt-get \"${APT_OPTS[@]}\" install") != 1 {
+		t.Error("setup-hosted-kvm.sh should install cpu-checker in a single apt-get install call")
+	}
+	if !strings.Contains(setupScript, "cpu-checker") {
+		t.Error("setup-hosted-kvm.sh must still install cpu-checker")
+	}
+	for _, want := range []string{"--iso", "--cloud", "SHA256SUMS", "--speed-limit"} {
+		if !strings.Contains(downloadScript, want) {
+			t.Errorf("download-images.sh missing %q", want)
+		}
 	}
 	if runEnv["SKIP_BUILD"] != "1" {
 		t.Errorf("integration test step SKIP_BUILD = %q, want \"1\"", runEnv["SKIP_BUILD"])
@@ -476,8 +611,17 @@ func TestCISafetyHostedBuildAndDiagnostics(t *testing.T) {
 		"/var/log/nginx/error.log",
 		"/var/log/apache2/error.log",
 	} {
-		if !strings.Contains(diagRun, want) {
-			t.Errorf("Collect diagnostics step missing %q", want)
+		if !strings.Contains(diagScript, want) {
+			t.Errorf("collect-diagnostics.sh missing %q", want)
+		}
+	}
+	if bash, err := exec.LookPath("bash"); err == nil {
+		scriptPath := filepath.Join(root, "tests/integration/download-images.sh")
+		if out, err := ciSafetyRun(t, root, nil, bash, scriptPath, "--help"); err != nil {
+			t.Errorf("download-images.sh --help failed: %v: %s", err, out)
+		}
+		if out, err := ciSafetyRun(t, root, nil, bash, scriptPath, "--bogus"); err == nil {
+			t.Errorf("download-images.sh --bogus should fail, got: %s", out)
 		}
 	}
 }

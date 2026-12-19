@@ -216,7 +216,7 @@ CMS-HA-Infrastructure/
 ├── puppet/                          # Puppet manifests and modules (role-based)
 ├── templates/                       # Configuration templates (Go text/template)
 ├── ansible/                         # Infra as code: libvirt networks + VM domains (create/declare)
-├── tests/integration/run.sh         # End-to-end integration driver (deploy + verify + failover)
+├── tests/integration/               # Integration driver (`run.sh`) + hosted KVM setup/download/diagnostics helpers
 ├── docs/SECURITY.md                 # Non-root access, host-key TOFU, CI scanning model
 ├── docs/LEGACY-V1-MAPPING.md        # v1 shell scripts → v2 commands (legacy scripts removed)
 ├── .github/workflows/ci.yml         # CI: build/tests + lint + kustomize/kubeconform + ansible-lint + security scan
@@ -599,18 +599,15 @@ dispatch with `jumpstart_image=iso` and `fast_provisioning=false`.
 
 ## CI Pipeline
 
-The GitHub Actions CI validates pushes to `main`/`feature/rewrite-in-go` and pull requests targeting `main`:
+The GitHub Actions CI validates pushes to `main` and pull requests targeting `main`:
 
 | Job | Tool | Scope |
 |:----|:-----|:------|
-| **Go Build & Test** | `go build` + `go vet` + `go test` + coverage | CLI binary compilation, unit tests, 40% global coverage floor and (on PRs) a 40% changed-line gate; `go-coverage` artifact |
-| Workflow Lint | actionlint + yamllint | Workflow syntax and pinned-action hygiene |
-| Shell Lint | ShellCheck + `bash -n` | All `.sh` scripts |
-| YAML Lint | yamllint | Kubernetes manifests, monitoring configs |
-| K8s Validation | Kustomize + kubeconform | Non-empty rendered manifests against v1.37.2 schemas; invalid, errored or skipped resources fail |
-| Puppet Lint | puppet-lint + `puppet parser validate` | All `.pp` manifests |
-| Ansible Validate | `ansible-lint` + `--syntax-check` | Playbooks, roles and inventory |
+| **Build & Test Go CLI** | `go vet` + `staticcheck` + `go build` + `go test -race` + coverage | Static CLI binary compilation, single-pass race + coverage unit tests, 40% global coverage floor and (on PRs) a 40% changed-line gate; `go-coverage` artifact |
+| Lint Static Assets | actionlint + ShellCheck + `bash -n` + yamllint + Kustomize + kubeconform | Workflow hygiene, all `.sh` scripts, YAML manifests, and non-empty rendered K8s manifests against v1.37.2 schemas |
+| Validate IaC | puppet-lint + `puppet parser validate` + `ansible-lint` + `--syntax-check` | All `.pp` manifests, Ansible playbooks, roles, inventory, and exact collection version pinning |
 | Security Scan | gosec + govulncheck + Gitleaks + Trivy | Go SAST, dependency CVEs, committed secrets, secrets/misconfig |
+| CI Summary | Summary gate (`ci-pass`) | Aggregates all required CI jobs for branch protection |
 | Integration (KVM lab) | `tests/integration/run.sh` | Self-hosted `kvm` runner: deploy + verify + 5 failover scenarios (manual dispatch) |
 | Integration (hosted) | `tests/integration/run.sh` | `ubuntu-24.04` nested KVM: deploy + verify + traffic + drills + failover on the reduced topology (push to `main`, nightly cloud, release PXE, manual dispatch) |
 | Release | CI + ISO/PXE integration + GoReleaser + Syft + Cosign | Tag `v*`: CI and full PXE gate on the tagged SHA before publication; archives, checksums, SBOMs and keyless signature (see `docs/RELEASING.md`) |

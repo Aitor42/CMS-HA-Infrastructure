@@ -76,7 +76,7 @@ func TestDocumentationTracksPinnedVersions(t *testing.T) {
 			t.Fatalf("README.md still mentions stale implementation detail %q", stale)
 		}
 	}
-	if !strings.Contains(readme, "validates pushes to `main`/`feature/rewrite-in-go`") {
+	if !strings.Contains(readme, "validates pushes to `main` and pull requests targeting `main`") {
 		t.Fatal("README.md CI trigger description does not match ci.yml")
 	}
 }
