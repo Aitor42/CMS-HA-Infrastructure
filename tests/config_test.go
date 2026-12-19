@@ -221,8 +221,8 @@ func TestConfig_SecretsEncryption(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to generate key: %v", err)
 	}
-	if pub == "" || priv == "" {
-		t.Fatalf("empty keypair generated")
+	if !strings.HasPrefix(pub, "age1pq1") || !strings.HasPrefix(priv, "AGE-SECRET-KEY-PQ-1") {
+		t.Fatalf("expected post-quantum hybrid keypair, got public key %q", pub)
 	}
 
 	secret := "SuperSecretPassword123"

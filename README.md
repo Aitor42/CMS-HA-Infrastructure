@@ -47,7 +47,7 @@ The environment is driven by three cooperating layers:
 | **Internal PKI** | Private Certificate Authority (step-ca) with automated TLS trust distribution |
 | **Infrastructure as Code (optional)** | Ansible (`community.libvirt`) declares networks, disks and VM domains; the Go `init-vms` phase is the default/gate path |
 | **Automated Backups** | Daily dump + off-DRBD upload to a Garage S3 store (container on the hypervisor), automated restore drill, `BackupMissing` alert |
-| **Secret Hardening** | `age` (X25519) auto-encryption of `config.yaml` secrets on first load (key kept at `~/.config/cms-ha/`, never committed); K3s join token distributed as a `0600` file — never in argv; database/WordPress/CA credentials supplied in `config.yaml` |
+| **Secret Hardening** | Post-quantum hybrid `age` (`ML-KEM-768 + X25519`) auto-encryption of `config.yaml` secrets on first load (key kept at `~/.config/cms-ha/`, never committed); K3s join token distributed as a `0600` file — never in argv; database/WordPress/CA credentials supplied in `config.yaml` |
 | **Access Hardening** | Non-root deploy account (`ssh.user`) with transparent `sudo -n`; direct root SSH disabled (`PermitRootLogin no`) on every node; SSH host keys pinned on first use (TOFU, fail-closed on mismatch) — see `docs/SECURITY.md` |
 | **Strict Failure Semantics** | Critical DRBD/K3s failures abort deployment; failover tests validate shutdown, report un-runnable scenarios as `SKIP`, and reject skips in `--require-all` mode |
 | **CI/CD Pipeline** | GitHub Actions: Go test (-race), ShellCheck, yamllint, kubeconform, puppet-lint, ansible-lint, and a security job (`gosec` + `govulncheck` + `Trivy`) |

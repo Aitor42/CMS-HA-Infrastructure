@@ -3,18 +3,28 @@ package root
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/Aitor42/CMS-HA-Infrastructure/internal/config"
 )
 
-func TestSecretsRotate(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
+func resetRotateFlags(t *testing.T) {
+	t.Helper()
 	t.Cleanup(func() {
 		configPath = defaultConfigPath
 		rootCmd.SetArgs(nil)
+		if cmd, _, err := rootCmd.Find([]string{"secrets", "rotate"}); err == nil {
+			_ = cmd.Flags().Set("key", "")
+			_ = cmd.Flags().Set("new-key", "")
+		}
 	})
+}
+
+func TestSecretsRotate(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	resetRotateFlags(t)
 
 	oldPublic, oldPrivate, err := config.GenerateKey()
 	if err != nil {
@@ -57,6 +67,9 @@ func TestSecretsRotate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read new key: %v", err)
 	}
+	if !strings.HasPrefix(strings.TrimSpace(string(newPrivate)), "AGE-SECRET-KEY-PQ-1") {
+		t.Fatal("rotated age.key is not a post-quantum hybrid identity")
+	}
 	cfg, err := config.LoadWithKey(configPath, keyPath)
 	if err != nil {
 		t.Fatalf("load rekeyed config: %v", err)
@@ -71,7 +84,54 @@ func TestSecretsRotate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse new key: %v", err)
 	}
+	if !strings.HasPrefix(newPublic, "age1pq1") {
+		t.Fatalf("rotated public key = %q, want age1pq1 prefix", newPublic)
+	}
 	if newPublic == oldPublic {
 		t.Fatal("age identity was not rotated")
+	}
+}
+
+func TestSecretsRotateRejectsInvalidNewKeyWithoutBackup(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	resetRotateFlags(t)
+
+	_, oldPrivate, err := config.GenerateKey()
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+
+	dir := t.TempDir()
+	oldKeyPath := filepath.Join(dir, "old.key")
+	badNewKeyPath := filepath.Join(dir, "bad-new.key")
+	if err := os.WriteFile(oldKeyPath, []byte(oldPrivate+"\n"), 0600); err != nil {
+		t.Fatalf("write old key: %v", err)
+	}
+	if err := os.WriteFile(badNewKeyPath, []byte("AGE-SECRET-KEY-1not-post-quantum\n"), 0600); err != nil {
+		t.Fatalf("write bad new key: %v", err)
+	}
+
+	cfgFile := filepath.Join(dir, "config.yaml")
+	origContent := "database:\n  user: cms\n  password: stay-untouched\n"
+	if err := os.WriteFile(cfgFile, []byte(origContent), 0600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	rootCmd.SetArgs([]string{"-c", cfgFile, "secrets", "rotate", "--key", oldKeyPath, "--new-key", badNewKeyPath})
+	if err := rootCmd.Execute(); err == nil {
+		t.Fatal("secrets rotate accepted a non-post-quantum --new-key")
+	}
+
+	backups, err := filepath.Glob(cfgFile + ".bak-*")
+	if err != nil || len(backups) != 0 {
+		t.Fatalf("config backups = %v, %v; want none on rejected --new-key", backups, err)
+	}
+	after, err := os.ReadFile(cfgFile)
+	if err != nil {
+		t.Fatalf("read config: %v", err)
+	}
+	if string(after) != origContent {
+		t.Fatal("rejected rotate modified config.yaml")
 	}
 }
