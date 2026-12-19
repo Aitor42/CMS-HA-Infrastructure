@@ -79,13 +79,27 @@ test-cover: ## Run Go tests with cross-package coverage (coverage.out)
 	$(GO) test -coverpkg=./... -coverprofile=coverage.out ./...
 	@$(GO) tool cover -func=coverage.out | tail -1
 
+.PHONY: test-cover-race
+test-cover-race: ## Run Go tests once with race detection (cgo) and cross-package coverage
+	@echo "▶ Running tests with race detection and coverage (cgo enabled)..."
+	CGO_ENABLED=1 $(GO) test -race -coverpkg=./... -coverprofile=coverage.out ./...
+	@$(GO) tool cover -func=coverage.out | tail -1
+
+define CHECK_COVERAGE_MIN
+@total=$$($(GO) tool cover -func=coverage.out | tail -1 | awk '{print $$3}' | tr -d '%'); \
+awk -v total="$$total" -v min="$(COVERAGE_MIN)" 'BEGIN { \
+	if (total < min) { printf "✖ coverage %.1f%% is below the %.1f%% minimum\n", total, min; exit 1 } \
+	printf "✔ coverage %.1f%% (minimum %.1f%%)\n", total, min \
+}'
+endef
+
 .PHONY: coverage-check
 coverage-check: test-cover ## Fail if aggregate coverage is below COVERAGE_MIN
-	@total=$$($(GO) tool cover -func=coverage.out | tail -1 | awk '{print $$3}' | tr -d '%'); \
-	awk -v total="$$total" -v min="$(COVERAGE_MIN)" 'BEGIN { \
-		if (total < min) { printf "✖ coverage %.1f%% is below the %.1f%% minimum\n", total, min; exit 1 } \
-		printf "✔ coverage %.1f%% (minimum %.1f%%)\n", total, min \
-	}'
+	$(CHECK_COVERAGE_MIN)
+
+.PHONY: coverage-check-race
+coverage-check-race: test-cover-race ## Run race+coverage tests once and fail if below COVERAGE_MIN
+	$(CHECK_COVERAGE_MIN)
 
 .PHONY: coverage-diff
 coverage-diff: ## Enforce coverage on changed Go lines (requires coverage.out)

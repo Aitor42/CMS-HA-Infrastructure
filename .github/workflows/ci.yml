@@ -3,7 +3,7 @@ name: CI Pipeline
 on:
   workflow_call:
   push:
-    branches: ["main", "feature/rewrite-in-go"]
+    branches: ["main"]
   pull_request:
     branches: ["main"]
 
@@ -36,7 +36,7 @@ jobs:
   build-go:
     name: Build & Test Go CLI
     runs-on: ubuntu-latest
-    # Keep production builds static; the race step explicitly enables cgo.
+    # Keep production builds static; the race+coverage step explicitly enables cgo.
     env:
       GOFLAGS: -trimpath
       # Match the production binary, not the race detector's requirements.
@@ -79,13 +79,10 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libvirt-clients
 
-      - name: Run unit tests with race detection
+      - name: Run unit tests with race detection and enforce coverage minimum
         env:
           CGO_ENABLED: "1"
-        run: make test
-
-      - name: Generate coverage profile and enforce minimum
-        run: make coverage-check
+        run: make coverage-check-race
 
       - name: Fetch the pull-request base branch
         if: github.event_name == 'pull_request'
@@ -105,10 +102,10 @@ jobs:
           if-no-files-found: error
 
   # ─────────────────────────────────────────────────────────────────────────────
-  # 2. GitHub Actions Workflow Linting
+  # 2. Static Asset Linting (Actions, Shell, YAML, Kubernetes)
   # ─────────────────────────────────────────────────────────────────────────────
-  lint-actions:
-    name: Lint GitHub Actions workflows
+  lint-static:
+    name: Lint Static Assets (Actions, Shell, YAML, K8s)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -126,18 +123,6 @@ jobs:
         run: |
           go install "github.com/rhysd/actionlint/cmd/actionlint@${ACTIONLINT_VERSION}"
           actionlint
-
-  # ─────────────────────────────────────────────────────────────────────────────
-  # 3. Shell Script Linting (ShellCheck) + Syntax Validation (bash -n)
-  # ─────────────────────────────────────────────────────────────────────────────
-  lint-shell:
-    name: Lint Shell Scripts
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
 
       - name: ShellCheck — static analysis
         uses: ludeeus/action-shellcheck@00cae500b08a931fb5698e11e79bfbd38e612a38 # 2.0.0
@@ -165,18 +150,6 @@ jobs:
           fi
           echo "✔ All shell scripts pass syntax check"
 
-  # ─────────────────────────────────────────────────────────────────────────────
-  # 3. YAML Manifest Validation
-  # ─────────────────────────────────────────────────────────────────────────────
-  lint-yaml:
-    name: Lint YAML Manifests
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-
       - name: Install yamllint
         run: pip install "yamllint==${YAMLLINT_VERSION}"
 
@@ -187,18 +160,6 @@ jobs:
             templates/monitoring/ \
             templates/cobbler/ubuntu-24.04-autoinstall.yaml \
             .github/workflows/
-
-  # ─────────────────────────────────────────────────────────────────────────────
-  # 4. Kubernetes Manifest Validation (kubeconform)
-  # ─────────────────────────────────────────────────────────────────────────────
-  validate-k8s:
-    name: Validate Kubernetes Manifests
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
 
       - name: Install kubeconform
         run: |
@@ -224,10 +185,10 @@ jobs:
         run: make lint-k8s
 
   # ─────────────────────────────────────────────────────────────────────────────
-  # 5. Puppet Manifest Validation
+  # 3. IaC Validation (Puppet & Ansible)
   # ─────────────────────────────────────────────────────────────────────────────
-  lint-puppet:
-    name: Validate Puppet Manifests
+  lint-iac:
+    name: Validate IaC (Puppet & Ansible)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -257,18 +218,6 @@ jobs:
       - name: Validate Puppet syntax
         run: |
           find puppet/ -name "*.pp" -print0 | xargs -0 -n1 puppet parser validate
-
-  # ─────────────────────────────────────────────────────────────────────────────
-  # 6. Ansible Validation (ansible-lint + playbook syntax check)
-  # ─────────────────────────────────────────────────────────────────────────────
-  validate-ansible:
-    name: Validate Ansible
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
 
       - name: Setup Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
@@ -305,7 +254,7 @@ jobs:
             ansible/playbooks/provision.yml
 
   # ─────────────────────────────────────────────────────────────────────────────
-  # 7. Security Scanning — gosec + govulncheck + Gitleaks + Trivy
+  # 4. Security Scanning — gosec + govulncheck + Gitleaks + Trivy
   #    Gate: no HIGH/CRITICAL findings in code (gosec), dependencies
   #    (govulncheck/Trivy vuln) or committed secrets (Gitleaks/Trivy).
   #    Kubernetes misconfig is reported but not blocking (see docs/SECURITY.md).
@@ -383,43 +332,31 @@ jobs:
           format: table
 
   # ─────────────────────────────────────────────────────────────────────────────
-  # 8. Summary Gate — all checks must pass for merge
+  # 5. Summary Gate — all checks must pass for merge
   # ─────────────────────────────────────────────────────────────────────────────
   ci-pass:
     name: CI Summary
     if: always()
     needs:
       - build-go
-      - lint-actions
-      - lint-shell
-      - lint-yaml
-      - validate-k8s
-      - lint-puppet
-      - validate-ansible
+      - lint-static
+      - lint-iac
       - security-scan
     runs-on: ubuntu-latest
     steps:
       - name: Check results
         run: |
           echo "=== CI Pipeline Results ==="
-          echo "build-go:           ${{ needs.build-go.result }}"
-          echo "lint-actions:       ${{ needs.lint-actions.result }}"
-          echo "lint-shell:         ${{ needs.lint-shell.result }}"
-          echo "lint-yaml:          ${{ needs.lint-yaml.result }}"
-          echo "validate-k8s:      ${{ needs.validate-k8s.result }}"
-          echo "lint-puppet:        ${{ needs.lint-puppet.result }}"
-          echo "validate-ansible:   ${{ needs.validate-ansible.result }}"
-          echo "security-scan:      ${{ needs.security-scan.result }}"
+          echo "build-go:      ${{ needs.build-go.result }}"
+          echo "lint-static:   ${{ needs.lint-static.result }}"
+          echo "lint-iac:      ${{ needs.lint-iac.result }}"
+          echo "security-scan: ${{ needs.security-scan.result }}"
 
           # Skipped and cancelled dependencies are not successful checks.
           for result in \
             "${{ needs.build-go.result }}" \
-            "${{ needs.lint-actions.result }}" \
-            "${{ needs.lint-shell.result }}" \
-            "${{ needs.lint-yaml.result }}" \
-            "${{ needs.validate-k8s.result }}" \
-            "${{ needs.lint-puppet.result }}" \
-            "${{ needs.validate-ansible.result }}" \
+            "${{ needs.lint-static.result }}" \
+            "${{ needs.lint-iac.result }}" \
             "${{ needs.security-scan.result }}"; do
             if [ "$result" != "success" ]; then
               echo "::error::Every required CI check must succeed (got: $result)"
