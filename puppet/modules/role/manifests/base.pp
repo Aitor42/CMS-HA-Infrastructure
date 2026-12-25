@@ -115,19 +115,50 @@ class role::base {
     ensure => installed,
   }
 
+  # Ubuntu 24.04 ships OpenSSH socket-activated: ssh.socket listens on port 22
+  # and ssh.service may legitimately be inactive between connections. Forcing
+  # a `service` resource for sshd to `ensure => running` against a socket-owned
+  # port can block systemd until Puppet's 3600s watchdog kills the run. Manage
+  # the listener through a small helper that prefers the socket when it exists.
+  file { '/usr/local/sbin/cms-ha-manage-ssh.sh':
+    ensure  => file,
+    owner   => 'root',
+    group   => 'root',
+    mode    => '0755',
+    source  => 'puppet:///modules/role/cms-ha/cms-manage-ssh.sh',
+    require => Package['openssh-server'],
+  }
+
+  exec { 'ssh-listener-ready':
+    command => '/usr/local/sbin/cms-ha-manage-ssh.sh ready',
+    unless  => '/usr/local/sbin/cms-ha-manage-ssh.sh check',
+    require => [
+      Package['openssh-server'],
+      File['/usr/local/sbin/cms-ha-manage-ssh.sh'],
+    ],
+    timeout => 60,
+  }
+
+  # Validate and reload only an already-active daemon. Reloading an inactive
+  # socket-activated service would try to start it against the active socket;
+  # the next connection already reads this configuration after socket activation.
+  exec { 'reload-ssh-config':
+    command     => '/usr/local/sbin/cms-ha-manage-ssh.sh reload',
+    refreshonly => true,
+    require     => [
+      Package['openssh-server'],
+      File['/usr/local/sbin/cms-ha-manage-ssh.sh'],
+    ],
+    timeout     => 60,
+  }
+
   file { '/etc/ssh/sshd_config.d/10-cms-ha-root-login.conf':
     ensure  => file,
     owner   => 'root',
     group   => 'root',
     mode    => '0644',
     content => "PermitRootLogin no\n",
-    notify  => Service['sshd'],
-    require => Package['openssh-server'],
-  }
-
-  service { 'sshd':
-    ensure  => running,
-    enable  => true,
+    notify  => Exec['reload-ssh-config'],
     require => Package['openssh-server'],
   }
 
