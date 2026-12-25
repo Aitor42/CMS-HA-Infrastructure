@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -18,10 +19,11 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// TestOrderCatalogNodesStartsHeaviestRolesFirst pins the longest-processing-
-// time-first order: the frontends and the monitor do the most package work, so
-// starting them first lets the concurrency window drain evenly instead of
-// leaving their runtime as the tail.
+// TestOrderCatalogNodesStartsHeaviestRolesFirst pins storage first (frontends
+// depend on its NFS export) and then the longest-processing-time-first order:
+// the frontends and the monitor do the most package work, so prioritizing them
+// lets the concurrency window drain evenly instead of leaving their runtime as
+// the tail.
 func TestOrderCatalogNodesStartsHeaviestRolesFirst(t *testing.T) {
 	cfg := puppetTestConfig()
 	p := &Phase{cfg: cfg}
@@ -38,6 +40,7 @@ func TestOrderCatalogNodesStartsHeaviestRolesFirst(t *testing.T) {
 	}
 
 	wantHead := []string{
+		"10.10.0.15",  // storage: NFS export consumed by CMS frontends
 		"10.20.0.101", // CMS frontend: WordPress, PHP and Apache
 		"10.10.0.16",  // monitor: Prometheus, Grafana, Alertmanager
 		"10.10.0.11",  // masters
@@ -87,7 +90,24 @@ func TestRunFirstCatalogUsesTheOrderedSchedule(t *testing.T) {
 		t.Fatalf("runFirstCatalog() = %v", err)
 	}
 
-	want := p.orderCatalogNodes(nodes)
+	// Frontends are held until storage converges, so with a single worker they
+	// run after the other nodes even though their priority rank is second.
+	ordered := p.orderCatalogNodes(nodes)
+	frontendIPs := map[string]bool{}
+	for _, frontend := range cfg.Nodes.CMSFrontends {
+		frontendIPs[frontend.IP] = true
+	}
+	var want []config.NodeSpec
+	for _, spec := range ordered {
+		if !frontendIPs[spec.IP] {
+			want = append(want, spec)
+		}
+	}
+	for _, spec := range ordered {
+		if frontendIPs[spec.IP] {
+			want = append(want, spec)
+		}
+	}
 	if len(started) != len(want) {
 		t.Fatalf("catalog ran on %d nodes, want %d: %v", len(started), len(want), started)
 	}
@@ -95,6 +115,176 @@ func TestRunFirstCatalogUsesTheOrderedSchedule(t *testing.T) {
 		if started[i] != want[i].IP {
 			t.Errorf("catalog start order[%d] = %s, want %s", i, started[i], want[i].IP)
 		}
+	}
+}
+
+func TestRunFirstCatalogWaitsForStorageBeforeFrontends(t *testing.T) {
+	t.Setenv("PUPPET_CONCURRENCY", "6")
+	cfg := puppetTestConfig()
+	cfg.Nodes.CMSFrontends = append(cfg.Nodes.CMSFrontends, config.NodeDetail{
+		Name: "web2", IP: "10.20.0.102", FQDN: "web2.lab.main",
+	})
+	storageIP := cfg.Nodes.Storage.IP
+	frontendIPs := map[string]bool{}
+	nodes := []config.NodeSpec{
+		{Name: "monitor", IP: cfg.Nodes.Monitor.IP, FQDN: cfg.Nodes.Monitor.FQDN},
+		{Name: cfg.Nodes.Storage.Name, IP: storageIP, FQDN: cfg.Nodes.Storage.FQDN},
+	}
+	for _, frontend := range cfg.Nodes.CMSFrontends {
+		frontendIPs[frontend.IP] = true
+		nodes = append(nodes, config.NodeSpec{Name: frontend.Name, IP: frontend.IP, FQDN: frontend.FQDN})
+	}
+
+	var mu sync.Mutex
+	var events []string
+	record := func(event string) {
+		mu.Lock()
+		events = append(events, event)
+		mu.Unlock()
+	}
+	storageStarted := make(chan struct{})
+	releaseStorage := make(chan struct{})
+	monitorDone := make(chan struct{})
+	fake := &testutil.FakeExecutor{}
+	fake.RunFunc = func(ctx context.Context, host, cmd string) (string, string, int, error) {
+		if !strings.Contains(cmd, "puppet agent -t") {
+			return "", "", 0, nil
+		}
+		switch {
+		case host == storageIP:
+			record("start|" + host)
+			close(storageStarted)
+			select {
+			case <-releaseStorage:
+			case <-ctx.Done():
+				return "", "", -1, ctx.Err()
+			}
+			record("finish|" + host)
+			return "", "", 0, nil
+		case frontendIPs[host]:
+			record("start|" + host)
+			return "", "", 0, nil
+		case host == cfg.Nodes.Monitor.IP:
+			record("start|" + host)
+			close(monitorDone)
+			return "", "", 0, nil
+		default:
+			record("start|" + host)
+			return "", "", 0, nil
+		}
+	}
+	p := &Phase{cfg: cfg, pool: fake}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	errCh := make(chan error, 1)
+	go func() { errCh <- p.runFirstCatalog(ctx, nodes) }()
+
+	select {
+	case <-storageStarted:
+	case <-ctx.Done():
+		t.Fatal("storage catalog never started")
+	}
+	select {
+	case <-monitorDone:
+	case <-ctx.Done():
+		t.Fatal("non-dependent catalog never ran while storage was pending")
+	}
+	mu.Lock()
+	for _, event := range events {
+		for host := range frontendIPs {
+			if event == "start|"+host {
+				t.Errorf("frontend %s started before storage converged: %v", host, events)
+			}
+		}
+	}
+	mu.Unlock()
+
+	close(releaseStorage)
+	if err := <-errCh; err != nil {
+		t.Fatalf("runFirstCatalog() = %v", err)
+	}
+
+	storageFinished := -1
+	frontendsStarted := 0
+	mu.Lock()
+	for i, event := range events {
+		if event == "finish|"+storageIP {
+			storageFinished = i
+		}
+		if strings.HasPrefix(event, "start|") {
+			host := strings.TrimPrefix(event, "start|")
+			if frontendIPs[host] {
+				frontendsStarted++
+				if storageFinished < 0 || storageFinished > i {
+					t.Errorf("frontend %s started before storage finished: %v", host, events)
+				}
+			}
+		}
+	}
+	mu.Unlock()
+	if frontendsStarted != len(frontendIPs) {
+		t.Fatalf("frontends started = %d, want %d: %v", frontendsStarted, len(frontendIPs), events)
+	}
+}
+
+func TestRunFirstCatalogSkipsFrontendsWhenStorageFails(t *testing.T) {
+	t.Setenv("PUPPET_CONCURRENCY", "4")
+	cfg := puppetTestConfig()
+	frontend := cfg.Nodes.CMSFrontends[0]
+	nodes := []config.NodeSpec{
+		{Name: frontend.Name, IP: frontend.IP, FQDN: frontend.FQDN},
+		{Name: cfg.Nodes.Monitor.Name, IP: cfg.Nodes.Monitor.IP, FQDN: cfg.Nodes.Monitor.FQDN},
+		{Name: cfg.Nodes.Storage.Name, IP: cfg.Nodes.Storage.IP, FQDN: cfg.Nodes.Storage.FQDN},
+	}
+	var mu sync.Mutex
+	var ran []string
+	fake := &testutil.FakeExecutor{}
+	fake.RunFunc = func(_ context.Context, host, cmd string) (string, string, int, error) {
+		if strings.Contains(cmd, "puppet agent -t") {
+			mu.Lock()
+			ran = append(ran, host)
+			mu.Unlock()
+		}
+		if host == cfg.Nodes.Storage.IP {
+			return "", "nfs export failed", 1, nil
+		}
+		return "", "", 0, nil
+	}
+	p := &Phase{cfg: cfg, pool: fake}
+	err := p.runFirstCatalog(context.Background(), nodes)
+	if err == nil {
+		t.Fatal("runFirstCatalog() = nil, want storage failure")
+	}
+	for _, want := range []string{
+		cfg.Nodes.Storage.Name,
+		"nfs export failed",
+		"skipped CMS frontend",
+		frontend.Name,
+		"did not converge",
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error = %q, want %q", err.Error(), want)
+		}
+	}
+	if !slices.Contains(ran, cfg.Nodes.Storage.IP) || !slices.Contains(ran, cfg.Nodes.Monitor.IP) {
+		t.Errorf("storage and independent nodes must still run, got %v", ran)
+	}
+	if slices.Contains(ran, frontend.IP) {
+		t.Errorf("frontend ran despite storage failure: %v", ran)
+	}
+}
+
+func TestRunFirstCatalogRunsFrontendsWithoutStorageNode(t *testing.T) {
+	t.Setenv("PUPPET_CONCURRENCY", "2")
+	cfg := puppetTestConfig()
+	frontend := cfg.Nodes.CMSFrontends[0]
+	nodes := []config.NodeSpec{{Name: frontend.Name, IP: frontend.IP, FQDN: frontend.FQDN}}
+	fake := &testutil.FakeExecutor{}
+	p := &Phase{cfg: cfg, pool: fake}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := p.runFirstCatalog(ctx, nodes); err != nil {
+		t.Fatalf("runFirstCatalog() = %v", err)
 	}
 }
 

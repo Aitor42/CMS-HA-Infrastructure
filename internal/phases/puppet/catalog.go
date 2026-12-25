@@ -86,12 +86,14 @@ func isPuppetSSLResetError(stdout, stderr string) bool {
 }
 
 // catalogRank returns the role -> scheduling rank map for the first catalog.
-// Frontends install WordPress, PHP and Apache; the monitor installs Prometheus,
-// Grafana and Alertmanager. Starting the heaviest nodes last (the configured
-// order puts frontends near the end) made their runtime the tail of the phase
-// even though the concurrency window kept freeing slots earlier.
-// Longest-processing-time-first is the standard makespan heuristic and does not
-// change the concurrency limit itself.
+// internal-storage must rank first: CMS frontends mount its uploads export
+// during their catalog, and runFirstCatalog gates frontend dispatch on storage
+// convergence. The remaining ranks follow longest-processing-time-first:
+// frontends install WordPress, PHP and Apache; the monitor installs
+// Prometheus, Grafana and Alertmanager. Starting those heavy nodes late made
+// their runtime the tail of the phase while the concurrency window kept freeing
+// slots earlier. Longest-processing-time-first is the standard makespan
+// heuristic and does not change the concurrency limit itself.
 func (p *Phase) catalogRank() map[string]int {
 	ranks := map[string]int{}
 	mark := func(specs []config.NodeDetail, rank int) {
@@ -104,10 +106,10 @@ func (p *Phase) catalogRank() map[string]int {
 			}
 		}
 	}
-	mark(p.cfg.Nodes.CMSFrontends, 0)
-	mark([]config.NodeDetail{p.cfg.Nodes.Monitor}, 1)
-	mark(p.cfg.Nodes.Masters, 2)
-	mark([]config.NodeDetail{p.cfg.Nodes.Storage}, 3)
+	mark([]config.NodeDetail{p.cfg.Nodes.Storage}, 0)
+	mark(p.cfg.Nodes.CMSFrontends, 1)
+	mark([]config.NodeDetail{p.cfg.Nodes.Monitor}, 2)
+	mark(p.cfg.Nodes.Masters, 3)
 	mark(p.cfg.Nodes.Workers, 4)
 	mark(p.cfg.Nodes.LBs, 5)
 	mark([]config.NodeDetail{p.cfg.Nodes.Router}, 6)
@@ -152,13 +154,56 @@ func (p *Phase) runFirstCatalog(ctx context.Context, nodes []config.NodeSpec) er
 	}
 
 	ordered := p.orderCatalogNodes(nodes)
+
+	// CMS frontends mount internal-storage's NFS export during their catalog.
+	// Running both concurrently made a slow storage convergence fail the mount
+	// with "Connection refused" (runs 156 and 157). Keep storage in the initial
+	// wave and dispatch frontends only after it converges; if storage fails,
+	// skip the dependent frontends with an explicit error instead of attempting
+	// a doomed mount.
+	storageIP := strings.TrimSpace(p.cfg.Nodes.Storage.IP)
+	frontendIPs := make(map[string]bool)
+	for _, frontend := range p.cfg.Nodes.CMSFrontends {
+		if frontend.IP != "" && frontend.IP != storageIP {
+			frontendIPs[frontend.IP] = true
+		}
+	}
+	gateFrontends := false
+	if storageIP != "" && len(frontendIPs) > 0 {
+		hasStorage, hasFrontend := false, false
+		for _, spec := range ordered {
+			if spec.IP == storageIP {
+				hasStorage = true
+			}
+			if frontendIPs[spec.IP] {
+				hasFrontend = true
+			}
+		}
+		gateFrontends = hasStorage && hasFrontend
+	}
+	var initial, dependent []config.NodeSpec
+	for _, spec := range ordered {
+		if gateFrontends && frontendIPs[spec.IP] {
+			dependent = append(dependent, spec)
+			continue
+		}
+		initial = append(initial, spec)
+	}
+	if gateFrontends {
+		logging.Info("Waiting for internal-storage (%s) to converge before CMS frontends...", storageIP)
+	}
+
 	logging.Info("Running first catalog in parallel across %d nodes (concurrency limit: %d, source: %s)...", len(nodes), concurrency, source)
 
 	// A fixed worker pool consumes the sorted slice, so the first `concurrency`
-	// nodes to start are deterministically the heaviest ones. The previous
+	// nodes to start are deterministically the prioritized ones. The previous
 	// semaphore-per-goroutine version left that choice to the scheduler.
 	jobs := make(chan config.NodeSpec)
 	var wg sync.WaitGroup
+	var storageDone chan error
+	if gateFrontends {
+		storageDone = make(chan error, 1)
+	}
 
 	runNode := func(spec config.NodeSpec) {
 		logging.Info("Applying Puppet catalog on %s (%s)...", spec.Name, spec.IP)
@@ -184,12 +229,17 @@ func (p *Phase) runFirstCatalog(ctx context.Context, nodes []config.NodeSpec) er
 			stdout, stderr, code, err = p.pool.RunCommand(nodeCtx, spec.IP, cmd)
 		}
 
+		var nodeErr error
 		if err != nil || code != 0 {
+			nodeErr = fmt.Errorf("%s (%s): exit %d: %v\nSTDOUT: %s\nSTDERR: %s", spec.Name, spec.IP, code, err, strings.TrimSpace(stdout), strings.TrimSpace(stderr))
 			mu.Lock()
-			errs = append(errs, fmt.Sprintf("%s (%s): exit %d: %v\nSTDOUT: %s\nSTDERR: %s", spec.Name, spec.IP, code, err, strings.TrimSpace(stdout), strings.TrimSpace(stderr)))
+			errs = append(errs, nodeErr.Error())
 			mu.Unlock()
 		} else {
 			logging.Success("Node %s converged successfully", spec.Name)
+		}
+		if gateFrontends && spec.IP == storageIP {
+			storageDone <- nodeErr
 		}
 	}
 
@@ -202,8 +252,21 @@ func (p *Phase) runFirstCatalog(ctx context.Context, nodes []config.NodeSpec) er
 			}
 		}()
 	}
-	for _, spec := range ordered {
+	for _, spec := range initial {
 		jobs <- spec
+	}
+	if gateFrontends {
+		if err := <-storageDone; err != nil {
+			mu.Lock()
+			for _, spec := range dependent {
+				errs = append(errs, fmt.Sprintf("%s (%s): skipped CMS frontend: internal-storage (%s) did not converge: %v", spec.Name, spec.IP, storageIP, err))
+			}
+			mu.Unlock()
+		} else {
+			for _, spec := range dependent {
+				jobs <- spec
+			}
+		}
 	}
 	close(jobs)
 	wg.Wait()
