@@ -29,6 +29,15 @@ const (
 
 var aptRetryInterval = 5 * time.Second
 
+// Timeouts for the first-catalog attempt and its self-healing reset. Each
+// attempt gets its own context so a slow/failed catalog that ran close to its
+// deadline cannot leave the reset or retry with an already-expired context.
+// They are variables so tests can shorten them.
+var (
+	firstCatalogTimeout   = 10 * time.Minute
+	puppetSSLResetTimeout = 2 * time.Minute
+)
+
 // Phase installs the Puppet server and converges every node.
 type Phase struct {
 	cfg  *config.Config
@@ -431,14 +440,22 @@ func (p *Phase) hostsContent() string {
 	}
 	var b strings.Builder
 	for _, n := range p.cfg.AllNodes() {
-		if n.IP == "" || n.FQDN == "" {
+		if n.IP == "" {
 			continue
+		}
+		hostname := n.Hostname()
+		if hostname == "" {
+			continue
+		}
+		names := hostname
+		if n.Name != "" && n.Name != hostname {
+			names += " " + n.Name
 		}
 		if n.Name == p.cfg.Nodes.Jumpstart.Name {
-			fmt.Fprintf(&b, "%s\t%s %s puppet %s ca\n", n.IP, n.FQDN, n.Name, caHost)
+			fmt.Fprintf(&b, "%s\t%s puppet %s ca\n", n.IP, names, caHost)
 			continue
 		}
-		fmt.Fprintf(&b, "%s\t%s %s\n", n.IP, n.FQDN, n.Name)
+		fmt.Fprintf(&b, "%s\t%s\n", n.IP, names)
 	}
 	if vip := p.cfg.LBVIP(); vip != "" {
 		domain := strings.TrimSpace(p.cfg.Network.Main.Domain)
@@ -499,13 +516,10 @@ func autosignPolicy(jumpstartFQDN string, nodes []config.NodeSpec) string {
 }
 
 // certnameForSpec is the certname a node presents to the Puppet server. The
-// generated classifier uses the same FQDN-else-name fallback, so autosign and
-// node classification always agree.
+// generated classifier and autosign policy use the same FQDN-else-name
+// fallback, so a node without `fqdn` still converges.
 func certnameForSpec(n config.NodeSpec) string {
-	if fqdn := strings.TrimSpace(n.FQDN); fqdn != "" {
-		return fqdn
-	}
-	return strings.TrimSpace(n.Name)
+	return n.Hostname()
 }
 
 func (p *Phase) installAgents(ctx context.Context, nodes []config.NodeSpec) error {

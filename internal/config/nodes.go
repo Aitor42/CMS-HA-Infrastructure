@@ -20,6 +20,26 @@ type NodeSpec struct {
 	DiskGB       int
 }
 
+// Hostname returns the node identity used as the OS hostname, Puppet certname
+// and /etc/hosts entry: the trimmed FQDN when configured, falling back to the
+// short node name. Keeping one helper avoids phases disagreeing when `fqdn` is
+// omitted from config.yaml.
+func (n NodeDetail) Hostname() string {
+	return effectiveHostname(n.FQDN, n.Name)
+}
+
+// Hostname mirrors NodeDetail.Hostname for the flattened NodeSpec.
+func (n NodeSpec) Hostname() string {
+	return effectiveHostname(n.FQDN, n.Name)
+}
+
+func effectiveHostname(fqdn, name string) string {
+	if fqdn = strings.TrimSpace(fqdn); fqdn != "" {
+		return fqdn
+	}
+	return strings.TrimSpace(name)
+}
+
 func toSpec(n NodeDetail, fallbackIP string) NodeSpec {
 	ip := n.IP
 	if ip == "" {

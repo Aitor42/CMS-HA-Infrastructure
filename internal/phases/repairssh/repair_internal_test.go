@@ -1,11 +1,13 @@
 package repairssh
 
 import (
+	"context"
 	"os/exec"
 	"strings"
 	"testing"
 
 	"github.com/Aitor42/CMS-HA-Infrastructure/internal/config"
+	"github.com/Aitor42/CMS-HA-Infrastructure/internal/testutil"
 )
 
 func TestBootstrapHostsUsesTheConfiguredJumpstartIdentity(t *testing.T) {
@@ -25,6 +27,35 @@ func TestBootstrapHostsUsesTheConfiguredJumpstartIdentity(t *testing.T) {
 	content = bootstrapHostsContent(nodes, "10.10.0.10", "")
 	if !strings.Contains(content, "10.10.0.10 provisioner.lab.internal provisioner puppet\n") {
 		t.Fatalf("jumpstart IP was not recognised:\n%s", content)
+	}
+}
+
+func TestBootstrapHostsFallsBackToNodeNameWithoutFQDN(t *testing.T) {
+	nodes := []config.NodeSpec{
+		{Name: "jumpstart", IP: "10.10.0.10"},
+		{Name: "master1", IP: "10.10.0.11"},
+	}
+	content := bootstrapHostsContent(nodes, "10.10.0.10", "jumpstart")
+	for _, want := range []string{
+		"10.10.0.10 jumpstart puppet\n",
+		"10.10.0.11 master1\n",
+	} {
+		if !strings.Contains(content, want) {
+			t.Fatalf("bootstrap hosts missing %q:\n%s", want, content)
+		}
+	}
+}
+
+func TestSetHostnamesFallsBackToNodeNameWithoutFQDN(t *testing.T) {
+	fake := &testutil.FakeExecutor{}
+	p := &Phase{pool: fake}
+	if err := p.setHostnames(context.Background(), []config.NodeSpec{
+		{Name: "master1", IP: "10.10.0.11"},
+	}); err != nil {
+		t.Fatalf("setHostnames() = %v", err)
+	}
+	if len(fake.Commands) != 1 || !strings.Contains(fake.Commands[0].Cmd, "hostnamectl set-hostname master1") {
+		t.Fatalf("hostnamectl commands = %+v, want fallback hostname master1", fake.Commands)
 	}
 }
 

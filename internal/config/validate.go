@@ -340,10 +340,7 @@ func (c *Config) validateNodeFields() error {
 		// Puppet classifies and autosigns by certname, which is the FQDN when
 		// set and the node name otherwise. Two nodes with the same certname
 		// produce duplicate node blocks and an ambiguous catalog.
-		certname := strings.TrimSpace(n.FQDN)
-		if certname == "" {
-			certname = strings.TrimSpace(n.Name)
-		}
+		certname := n.Hostname()
 		if certname != "" {
 			if prev, ok := seenCertnames[certname]; ok {
 				return fmt.Errorf("duplicate Puppet certname %q (already used by %s)", certname, prev)

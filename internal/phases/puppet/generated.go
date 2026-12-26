@@ -22,10 +22,7 @@ func (p *Phase) generatedSitePP() ([]byte, error) {
 	var entries []entry
 
 	add := func(n config.NodeDetail, role string, params map[string]string) {
-		certname := strings.TrimSpace(n.FQDN)
-		if certname == "" {
-			certname = strings.TrimSpace(n.Name)
-		}
+		certname := n.Hostname()
 		if certname == "" || n.IP == "" {
 			return
 		}
