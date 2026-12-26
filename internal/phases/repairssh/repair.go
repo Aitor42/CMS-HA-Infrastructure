@@ -97,7 +97,11 @@ func (p *Phase) setHostnames(ctx context.Context, nodes []config.NodeSpec) error
 			continue
 		}
 		tasks[node.IP] = func(c context.Context, pool ssh.Executor) error {
-			cmd := fmt.Sprintf("hostnamectl set-hostname %s", node.FQDN)
+			hostname := node.Hostname()
+			if hostname == "" {
+				return fmt.Errorf("node with IP %s has neither FQDN nor name", node.IP)
+			}
+			cmd := fmt.Sprintf("hostnamectl set-hostname %s", hostname)
 			_, _, code, err := pool.RunCommand(c, node.IP, cmd)
 			if err != nil || code != 0 {
 				return fmt.Errorf("failed to set hostname on %s (exit %d): %v", node.IP, code, err)
@@ -150,15 +154,23 @@ func bootstrapHostsContent(nodes []config.NodeSpec, jumpstartIP, jumpstartName s
 	var sb strings.Builder
 	sb.WriteString("127.0.0.1 localhost\n")
 	for _, n := range nodes {
-		if n.IP == "" || n.FQDN == "" {
+		if n.IP == "" {
 			continue
+		}
+		hostname := n.Hostname()
+		if hostname == "" {
+			continue
+		}
+		names := hostname
+		if n.Name != "" && n.Name != hostname {
+			names += " " + n.Name
 		}
 		isJumpstart := (jumpstartIP != "" && n.IP == jumpstartIP) ||
 			(jumpstartName != "" && n.Name == jumpstartName)
 		if isJumpstart {
-			sb.WriteString(fmt.Sprintf("%s %s %s puppet\n", n.IP, n.FQDN, n.Name))
+			sb.WriteString(fmt.Sprintf("%s %s puppet\n", n.IP, names))
 		} else {
-			sb.WriteString(fmt.Sprintf("%s %s %s\n", n.IP, n.FQDN, n.Name))
+			sb.WriteString(fmt.Sprintf("%s %s\n", n.IP, names))
 		}
 	}
 	return sb.String()

@@ -80,8 +80,9 @@ func (p *Phase) registrationScript() (string, error) {
 			// collide silently with another entry; refuse to register it.
 			return "", fmt.Errorf("node %s has no MAC address; cannot register it in Cobbler", node.Name)
 		}
-		if node.FQDN == "" {
-			return "", fmt.Errorf("node %s has no FQDN; Cobbler cannot set its hostname", node.Name)
+		hostname := node.Hostname()
+		if hostname == "" {
+			return "", fmt.Errorf("node %s has neither FQDN nor name; Cobbler cannot set its hostname", node.Name)
 		}
 
 		cobblerServerIP := jumpIP
@@ -106,7 +107,7 @@ func (p *Phase) registrationScript() (string, error) {
 		scriptBuilder.WriteString(fmt.Sprintf("cobbler system add --name=%s --profile=%s --hostname=%s --ip-address=%s --mac=%s --interface=ens3 --static=1 --server=%s --kernel-options=%s --autoinstall-meta=%s --netboot-enabled=1\n",
 			shell.Quote(node.Name),
 			shell.Quote(cobbler.ProfileName),
-			shell.Quote(node.FQDN),
+			shell.Quote(hostname),
 			shell.Quote(node.IP),
 			shell.Quote(mac),
 			shell.Quote(cobblerServerIP),

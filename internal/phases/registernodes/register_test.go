@@ -65,23 +65,31 @@ func TestRegistrationScriptRejectsAMainNodeWithoutTheJumpstartMainIP(t *testing.
 	}
 }
 
-func TestRegistrationScriptRejectsNodesWithoutMACOrFQDN(t *testing.T) {
-	t.Run("missing MAC", func(t *testing.T) {
-		cfg := registerConfig()
-		cfg.Nodes.Masters[0].MAC = ""
-		p := &Phase{cfg: cfg}
-		if _, err := p.registrationScript(); err == nil || !strings.Contains(err.Error(), "MAC") {
-			t.Fatalf("registrationScript() = %v, want the missing MAC error", err)
+func TestRegistrationScriptRejectsNodesWithoutMAC(t *testing.T) {
+	cfg := registerConfig()
+	cfg.Nodes.Masters[0].MAC = ""
+	p := &Phase{cfg: cfg}
+	if _, err := p.registrationScript(); err == nil || !strings.Contains(err.Error(), "MAC") {
+		t.Fatalf("registrationScript() = %v, want the missing MAC error", err)
+	}
+}
+
+func TestRegistrationScriptFallsBackToNodeNameWithoutFQDN(t *testing.T) {
+	cfg := registerConfig()
+	cfg.Nodes.Masters[0].FQDN = ""
+	p := &Phase{cfg: cfg}
+	script, err := p.registrationScript()
+	if err != nil {
+		t.Fatalf("registrationScript() = %v, want the node-name fallback", err)
+	}
+	for _, want := range []string{
+		"--name='internal-master1'",
+		"--hostname='internal-master1'",
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("registration script is missing %q:\n%s", want, script)
 		}
-	})
-	t.Run("missing FQDN", func(t *testing.T) {
-		cfg := registerConfig()
-		cfg.Nodes.Masters[0].FQDN = ""
-		p := &Phase{cfg: cfg}
-		if _, err := p.registrationScript(); err == nil || !strings.Contains(err.Error(), "FQDN") {
-			t.Fatalf("registrationScript() = %v, want the missing FQDN error", err)
-		}
-	})
+	}
 }
 
 func TestRegistrationScriptClassifiesNodesBySubnetForNonSlash24Main(t *testing.T) {

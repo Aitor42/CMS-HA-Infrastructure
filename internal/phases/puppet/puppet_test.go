@@ -227,6 +227,71 @@ func TestRunFirstCatalogWaitsForStorageBeforeFrontends(t *testing.T) {
 	}
 }
 
+func TestRunFirstCatalogSelfHealUsesFreshContextsAndFallbackCertname(t *testing.T) {
+	t.Setenv("PUPPET_CONCURRENCY", "1")
+	prevCatalog, prevReset := firstCatalogTimeout, puppetSSLResetTimeout
+	firstCatalogTimeout = 80 * time.Millisecond
+	puppetSSLResetTimeout = 80 * time.Millisecond
+	t.Cleanup(func() {
+		firstCatalogTimeout = prevCatalog
+		puppetSSLResetTimeout = prevReset
+	})
+
+	cfg := puppetTestConfig()
+	node := config.NodeSpec{Name: "cp1", IP: cfg.Nodes.Masters[0].IP}
+
+	var agentCalls atomic.Int32
+	var cleanCmd string
+	var resetExpired, retryExpired atomic.Bool
+	fake := &testutil.FakeExecutor{}
+	fake.RunFunc = func(ctx context.Context, host, cmd string) (string, string, int, error) {
+		switch {
+		case strings.Contains(cmd, "puppet agent -t"):
+			if agentCalls.Add(1) == 1 {
+				<-ctx.Done()
+				// A catalog that consumed its deadline can still print an SSL
+				// marker, which used to send self-healing into an expired
+				// shared context.
+				return "", "certificate verify failed", 1, nil
+			}
+			if ctx.Err() != nil {
+				retryExpired.Store(true)
+				return "", "", -1, ctx.Err()
+			}
+			return "", "", 0, nil
+		case strings.Contains(cmd, "puppetserver ca clean"):
+			if ctx.Err() != nil {
+				resetExpired.Store(true)
+			}
+			cleanCmd = cmd
+			return "", "", 0, nil
+		case strings.Contains(cmd, "rm -rf /etc/puppetlabs/puppet/ssl"):
+			if ctx.Err() != nil {
+				resetExpired.Store(true)
+			}
+			return "", "", 0, nil
+		default:
+			return "", "", 0, nil
+		}
+	}
+	p := &Phase{cfg: cfg, pool: fake}
+	if err := p.runFirstCatalog(context.Background(), []config.NodeSpec{node}); err != nil {
+		t.Fatalf("runFirstCatalog() = %v, want self-healing retry to succeed", err)
+	}
+	if resetExpired.Load() {
+		t.Error("self-healing reset ran with an already-expired context")
+	}
+	if retryExpired.Load() {
+		t.Error("catalog retry ran with an already-expired context")
+	}
+	if got := agentCalls.Load(); got != 2 {
+		t.Fatalf("catalog attempts = %d, want 2 (initial + retry)", got)
+	}
+	if !strings.Contains(cleanCmd, "--certname 'cp1'") {
+		t.Errorf("clean command = %q, want the fallback certname 'cp1'", cleanCmd)
+	}
+}
+
 func TestRunFirstCatalogSkipsFrontendsWhenStorageFails(t *testing.T) {
 	t.Setenv("PUPPET_CONCURRENCY", "4")
 	cfg := puppetTestConfig()
@@ -663,6 +728,28 @@ func TestGeneratedSitePPClassifiesConfiguredNodesByName(t *testing.T) {
 	}
 	if strings.Contains(site, "is_master => '") {
 		t.Errorf("generated site.pp quotes is_master, which Puppet rejects for a Boolean parameter:\n%s", site)
+	}
+}
+
+func TestGeneratedHostsAndClassifierFallBackToNodeNameWithoutFQDN(t *testing.T) {
+	cfg := puppetTestConfig()
+	cfg.Nodes.Masters[0].FQDN = ""
+	p := &Phase{cfg: cfg}
+
+	hosts := p.hostsContent()
+	for _, want := range []string{
+		"10.10.0.11\tcp1\n",
+	} {
+		if !strings.Contains(hosts, want) {
+			t.Errorf("generated hosts content is missing %q:\n%s", want, hosts)
+		}
+	}
+	site, err := p.generatedSitePP()
+	if err != nil {
+		t.Fatalf("generatedSitePP: %v", err)
+	}
+	if !strings.Contains(string(site), "node 'cp1'") {
+		t.Errorf("generated site.pp did not fall back to the node name:\n%s", site)
 	}
 }
 
