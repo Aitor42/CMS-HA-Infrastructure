@@ -65,6 +65,7 @@ func (c *Config) MainNodes() []NodeSpec {
 	var nodes []NodeSpec
 	if c.Nodes.Jumpstart.IPMain != "" {
 		js := toSpec(c.Nodes.Jumpstart, c.Nodes.Jumpstart.IPMain)
+		js.IP = c.Nodes.Jumpstart.IPMain
 		js.MAC = c.Nodes.Jumpstart.MACMain
 		nodes = append(nodes, js)
 	}

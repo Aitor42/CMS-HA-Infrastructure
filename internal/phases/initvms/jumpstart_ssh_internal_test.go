@@ -49,7 +49,9 @@ func TestWaitBootSSHFirstWaitSucceeds(t *testing.T) {
 	// lv stays nil on purpose: the success path must never touch libvirt, so
 	// an accidental recovery reboot would dereference it and fail the test.
 	p := bootPhase(pool)
-	p.waitBootSSH(context.Background())
+	if err := p.waitBootSSH(context.Background()); err != nil {
+		t.Fatalf("waitBootSSH: %v", err)
+	}
 	if pool.waits != 1 {
 		t.Fatalf("WaitForSSH called %d times, want 1 (no recovery reboot)", pool.waits)
 	}
@@ -62,7 +64,9 @@ func TestWaitBootSSHRecoversWithReboot(t *testing.T) {
 	// recovery proceeds, which is the behaviour under test.
 	p := bootPhase(pool)
 	p.lv = &libvirt.Client{URI: "qemu:///session"}
-	p.waitBootSSH(context.Background())
+	if err := p.waitBootSSH(context.Background()); err != nil {
+		t.Fatalf("waitBootSSH: %v", err)
+	}
 	if pool.waits != 2 {
 		t.Fatalf("WaitForSSH called %d times, want 2 (first wait + retry after recovery reboot)", pool.waits)
 	}
@@ -72,8 +76,52 @@ func TestWaitBootSSHGivesUpAfterReboot(t *testing.T) {
 	pool := &bootWaitExecutor{}
 	p := bootPhase(pool)
 	p.lv = &libvirt.Client{URI: "qemu:///session"}
-	p.waitBootSSH(context.Background())
+	if err := p.waitBootSSH(context.Background()); err != nil {
+		t.Fatalf("waitBootSSH returned %v on non-cancelled timeout, want nil", err)
+	}
 	if pool.waits != 2 {
 		t.Fatalf("WaitForSSH called %d times, want 2 (one wait + one retry after reboot)", pool.waits)
 	}
+}
+
+func TestWaitBootSSHAbortsOnCancelledContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	pool := &bootWaitExecutor{}
+	// lv stays nil on purpose: cancellation must abort BEFORE Destroy/Start.
+	p := bootPhase(pool)
+	err := p.waitBootSSH(ctx)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("waitBootSSH(cancelled) = %v, want context.Canceled", err)
+	}
+	if pool.waits > 1 {
+		t.Fatalf("WaitForSSH called %d times on cancelled context, want <= 1", pool.waits)
+	}
+
+	t.Run("cancelled during first WaitForSSH", func(t *testing.T) {
+		ctx2, cancel2 := context.WithCancel(context.Background())
+		pool2 := &cancelDuringWaitExecutor{cancel: cancel2}
+		p2 := &Phase{
+			cfg:  &config.Config{Nodes: config.NodesConfig{Jumpstart: config.NodeDetail{Name: "jumpstart", IP: "192.168.10.10"}}},
+			pool: pool2,
+		}
+		if err := p2.waitBootSSH(ctx2); !errors.Is(err, context.Canceled) {
+			t.Fatalf("waitBootSSH = %v, want context.Canceled", err)
+		}
+		if pool2.waits != 1 {
+			t.Fatalf("WaitForSSH called %d times, want 1", pool2.waits)
+		}
+	})
+}
+
+type cancelDuringWaitExecutor struct {
+	testutil.FakeExecutor
+	cancel context.CancelFunc
+	waits  int
+}
+
+func (e *cancelDuringWaitExecutor) WaitForSSH(_ context.Context, _ string, _ time.Duration) error {
+	e.waits++
+	e.cancel()
+	return context.Canceled
 }

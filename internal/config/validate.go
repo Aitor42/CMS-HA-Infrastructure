@@ -154,6 +154,9 @@ func (c *Config) validateMainVIP() error {
 			return fmt.Errorf("network.main.vip %s collides with node %s", c.Network.Main.VIP, n.Name)
 		}
 	}
+	if c.Nodes.Jumpstart.IPMain != "" && c.Nodes.Jumpstart.IPMain == c.Network.Main.VIP {
+		return fmt.Errorf("network.main.vip %s collides with node %s (ip_main)", c.Network.Main.VIP, c.Nodes.Jumpstart.Name)
+	}
 	return nil
 }
 
@@ -195,12 +198,15 @@ func (c *Config) validatePKI() error {
 		return fmt.Errorf("pki.cert_lifetime_hours must not exceed the provisioner's %dh maximum (got %d)",
 			MaxPKICertLifetimeHours, c.PKI.CertLifetimeHours)
 	}
+	if c.PKI.CertMinValidDays < 0 {
+		return fmt.Errorf("pki.cert_min_valid_days must not be negative (got %d)", c.PKI.CertMinValidDays)
+	}
 	// A certificate whose total lifetime is shorter than the minimum validity
-	// asserted by verify would fail as soon as it is issued.
-	if c.PKI.CertMinValidDays > 0 && c.PKI.CertLifetimeHours > 0 &&
-		c.PKI.CertLifetimeHours <= c.PKI.CertMinValidDays*24 {
+	// asserted by verify would fail as soon as it is issued (including when
+	// either setting relies on its default).
+	if effectiveLifetime, effectiveMinDays := c.LBTLSCertLifetimeHours(), c.LBTLSCertMinValidDays(); effectiveLifetime <= effectiveMinDays*24 {
 		return fmt.Errorf("pki.cert_lifetime_hours (%d) must exceed pki.cert_min_valid_days*24 (%d)",
-			c.PKI.CertLifetimeHours, c.PKI.CertMinValidDays*24)
+			effectiveLifetime, effectiveMinDays*24)
 	}
 	for _, dns := range c.PKI.CertDNSNames {
 		if !fqdnPattern.MatchString(dns) {
@@ -383,6 +389,15 @@ func (c *Config) validateNodeFields() error {
 			}
 			seenMACs[key] = n.Name
 		}
+	}
+	if ipMain := c.Nodes.Jumpstart.IPMain; ipMain != "" {
+		if ip := net.ParseIP(ipMain); ip == nil || ip.To4() == nil {
+			return fmt.Errorf("node %s has an invalid ip_main IPv4 address: %q", c.Nodes.Jumpstart.Name, ipMain)
+		}
+		if prev, ok := seenIPs[ipMain]; ok {
+			return fmt.Errorf("node %s ip_main reuses IP %s (already used by %s)", c.Nodes.Jumpstart.Name, ipMain, prev)
+		}
+		seenIPs[ipMain] = c.Nodes.Jumpstart.Name + " (ip_main)"
 	}
 	return nil
 }

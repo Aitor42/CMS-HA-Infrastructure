@@ -64,7 +64,7 @@ func (p *Pool) WaitForSSH(ctx context.Context, host string, timeout time.Duratio
 	defer timer.Stop()
 
 	for {
-		client, err := p.getClient(host)
+		client, err := p.getClient(pollCtx, host)
 		if err == nil {
 			session, err := client.NewSession()
 			if err == nil {
@@ -109,7 +109,7 @@ func (p *Pool) CanLogin(ctx context.Context, host string) bool {
 	if err := ctx.Err(); err != nil {
 		return false
 	}
-	client, err := p.getClient(host)
+	client, err := p.getClient(ctx, host)
 	if err != nil {
 		return false
 	}
@@ -138,6 +138,7 @@ func (p *Pool) ForgetHost(host string) {
 	p.knownHostsMu.Lock()
 	defer p.knownHostsMu.Unlock()
 
+	p.knownHostsGen++
 	if err := RemoveHostsFromKnownHosts(p.knownHostsPath, []string{host}); err != nil {
 		slog.Warn("could not drop the pinned host key",
 			"host", host, "path", p.knownHostsPath, "error", err)

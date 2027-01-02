@@ -155,10 +155,15 @@ func PollContext(ctx context.Context, cfg Config, fn func(context.Context) (bool
 // It is the boolean variant of Poll for callers that only need to know whether
 // the condition was observed, such as failover and drill scenarios.
 //
-// The attempt count reproduces a deadline loop: the first probe runs at once,
-// then one probe per interval, plus one final probe that may land just past the
-// deadline.
+// timeout bounds the overall wall-clock budget (even when fn performs slow I/O);
+// a non-positive timeout probes fn once if ctx is not cancelled.
 func Wait(ctx context.Context, timeout, interval time.Duration, fn func() bool) bool {
+	if timeout <= 0 {
+		if ctx.Err() != nil {
+			return false
+		}
+		return fn()
+	}
 	if interval <= 0 {
 		interval = time.Millisecond
 	}
@@ -166,7 +171,7 @@ func Wait(ctx context.Context, timeout, interval time.Duration, fn func() bool) 
 	if attempts < 1 {
 		attempts = 1
 	}
-	err := PollContext(ctx, Config{MaxAttempts: attempts, Interval: interval}, func(context.Context) (bool, error) {
+	err := PollContext(ctx, Config{MaxAttempts: attempts, Interval: interval, Timeout: timeout}, func(context.Context) (bool, error) {
 		return fn(), nil
 	})
 	return err == nil

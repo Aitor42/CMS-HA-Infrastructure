@@ -27,23 +27,32 @@ func init() {
 			keyInput, _ := cmd.Flags().GetString("key")
 			pubKey := strings.TrimSpace(keyInput)
 			if keyInput != "" {
-				if data, err := os.ReadFile(filepath.Clean(keyInput)); err == nil {
+				expandedKey := config.ExpandPath(keyInput)
+				if data, err := os.ReadFile(filepath.Clean(expandedKey)); err == nil {
 					pubKey = strings.TrimSpace(string(data))
 				}
 			} else {
-				if data, err := os.ReadFile("public.key"); err == nil {
-					pubKey = strings.TrimSpace(string(data))
-				} else if data, err := os.ReadFile(config.ExpandPath("${HOME}/.config/cms-ha/public.key")); err == nil {
-					pubKey = strings.TrimSpace(string(data))
+				for _, candidate := range []string{
+					config.ExpandPath("${HOME}/.config/cms-ha/age.pub"),
+					"public.key",
+					config.ExpandPath("${HOME}/.config/cms-ha/public.key"),
+				} {
+					if data, err := os.ReadFile(candidate); err == nil {
+						pubKey = strings.TrimSpace(string(data))
+						if pubKey != "" {
+							break
+						}
+					}
 				}
 			}
 			if pubKey == "" {
-				return fmt.Errorf("public key is required: provide --key or place public.key in current directory or ~/.config/cms-ha/public.key")
+				return fmt.Errorf("public key is required: provide --key or place age.pub / public.key in ~/.config/cms-ha/ or current directory")
 			}
-			if err := config.EncryptConfig(configPath, pubKey); err != nil {
+			resolvedConfigPath := config.ExpandPath(configPath)
+			if err := config.EncryptConfig(resolvedConfigPath, pubKey); err != nil {
 				return err
 			}
-			logging.Success("Configuration file %s encrypted successfully", configPath)
+			logging.Success("Configuration file %s encrypted successfully", resolvedConfigPath)
 			return nil
 		},
 	}
@@ -159,8 +168,9 @@ database/WordPress/CA credentials with their own procedures after rekeying.`,
 				return fmt.Errorf("new age key is identical to the current key; refusing a no-op rotation")
 			}
 
-			backupPath := configPath + ".bak-" + rotationStamp()
-			configData, err := os.ReadFile(configPath)
+			resolvedConfigPath := config.ExpandPath(configPath)
+			backupPath := resolvedConfigPath + ".bak-" + rotationStamp()
+			configData, err := os.ReadFile(resolvedConfigPath)
 			if err != nil {
 				return fmt.Errorf("read config before rotation: %w", err)
 			}
@@ -175,7 +185,7 @@ database/WordPress/CA credentials with their own procedures after rekeying.`,
 					return err
 				}
 			}
-			if err := config.RekeyConfig(configPath, oldKeyPath, newPublic); err != nil {
+			if err := config.RekeyConfig(resolvedConfigPath, oldKeyPath, newPublic); err != nil {
 				if pendingKeyPath != "" {
 					_ = os.Remove(pendingKeyPath)
 				}
@@ -192,7 +202,7 @@ database/WordPress/CA credentials with their own procedures after rekeying.`,
 					fmt.Fprintf(cmd.OutOrStdout(), "Old age key backup: %s\n", oldBackup)
 				}
 			} else {
-				logging.Success("Re-encrypted %s with the public key from %s", configPath, newKeyFlag)
+				logging.Success("Re-encrypted %s with the public key from %s", resolvedConfigPath, newKeyFlag)
 			}
 			fmt.Fprintf(cmd.OutOrStdout(), "Config backup: %s\n", backupPath)
 			return nil

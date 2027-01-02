@@ -157,7 +157,7 @@ func (p *Phase) deployJumpstart(ctx context.Context) error {
 		return err
 	}
 
-	diskPath := filepath.Join(p.cfg.VM.StorageDir, "jumpstart.qcow2")
+	diskPath := filepath.Join(p.cfg.VM.StorageDir, p.cfg.Nodes.Jumpstart.Name+".qcow2")
 	if err := hypervisor.EnsureDiskPathAvailable(diskPath); err != nil {
 		return err
 	}
@@ -243,7 +243,14 @@ func (p *Phase) deployJumpstart(ctx context.Context) error {
 		}
 	}
 
-	p.waitBootSSH(ctx)
+	// Drop any stale pinned host key from a previous Jumpstart instance before
+	// waiting for the freshly created VM to accept SSH.
+	if p.pool != nil && p.cfg.Nodes.Jumpstart.IP != "" {
+		p.pool.ForgetHost(p.cfg.Nodes.Jumpstart.IP)
+	}
+	if err := p.waitBootSSH(ctx); err != nil {
+		return err
+	}
 
 	logging.Success("Jumpstart VM deployed and started")
 	return nil
@@ -255,8 +262,13 @@ func (p *Phase) deployJumpstart(ctx context.Context) error {
 // network is already configured, which is exactly the daily CI failure of
 // 2026-11-21 after a run that had booted fine 18 s in. A fresh boot almost
 // always finishes the pass, so hard-reboot once and wait again before giving
-// up; the phase stays non-fatal because phase 01 owns the final gate.
-func (p *Phase) waitBootSSH(ctx context.Context) {
+// up; the phase stays non-fatal on timeout because phase 01 owns the final
+// gate, but context cancellation aborts immediately without a destructive
+// recovery reboot.
+func (p *Phase) waitBootSSH(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	name := p.cfg.Nodes.Jumpstart.Name
 	ip := p.cfg.Nodes.Jumpstart.IP
 
@@ -264,7 +276,10 @@ func (p *Phase) waitBootSSH(ctx context.Context) {
 	err := p.pool.WaitForSSH(ctx, ip, 3*time.Minute)
 	if err == nil {
 		logging.Success("Jumpstart VM is reachable via SSH at %s", ip)
-		return
+		return nil
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
 	logging.Warn("Jumpstart VM started, but SSH is not yet ready: %v", err)
 
@@ -276,10 +291,14 @@ func (p *Phase) waitBootSSH(ctx context.Context) {
 		logging.Warn("Failed to restart the Jumpstart VM for recovery: %v", err)
 	}
 	if err := p.pool.WaitForSSH(ctx, ip, 3*time.Minute); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		logging.Warn("Jumpstart SSH is still not ready after the recovery reboot: %v", err)
-		return
+		return nil
 	}
 	logging.Success("Jumpstart VM is reachable via SSH at %s after the recovery reboot", ip)
+	return nil
 }
 
 // jumpstartImageMode resolves the install path: the CLI flag wins, then the

@@ -41,10 +41,11 @@ type FakeExecutor struct {
 	// ReadFiles supplies ReadFile contents, keyed by host and remote path.
 	ReadFiles map[string]map[string][]byte
 
-	Commands   []Command
-	Scripts    []Command
-	CopiedDirs []Command
-	CopiedTars []Command
+	Commands       []Command
+	Scripts        []Command
+	CopiedDirs     []Command
+	CopiedTars     []Command
+	ForgottenHosts []string
 	// Files maps host -> remote path -> content written through CopyFile,
 	// CopyContent or CopyDir.
 	Files map[string]map[string][]byte
@@ -83,15 +84,15 @@ func (f *FakeExecutor) RunCommand(ctx context.Context, host, cmd string) (string
 	return "", "", 0, nil
 }
 
-// RunCommandToWriter mirrors RunCommand and forwards stdout to dst.
+// RunCommandToWriter mirrors RunCommand, forwards stdout to dst, and returns stderr.
 func (f *FakeExecutor) RunCommandToWriter(ctx context.Context, host, cmd string, dst io.Writer) (string, int, error) {
-	stdout, _, code, err := f.RunCommand(ctx, host, cmd)
+	stdout, stderr, code, err := f.RunCommand(ctx, host, cmd)
 	if dst != nil && stdout != "" {
 		if _, werr := io.WriteString(dst, stdout); werr != nil && err == nil {
 			err = werr
 		}
 	}
-	return stdout, code, err
+	return stderr, code, err
 }
 
 // RunCommandStdin mirrors RunCommand; the fake ignores stdin.
@@ -221,11 +222,12 @@ func (f *FakeExecutor) CanLogin(_ context.Context, host string) bool {
 	return f.WaitErr[host] == nil
 }
 
-// ForgetHost clears the programmed wait error for the host.
+// ForgetHost records that the host's pinned key was dropped without clearing
+// programmed reachability failures in WaitErr.
 func (f *FakeExecutor) ForgetHost(host string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	delete(f.WaitErr, host)
+	f.ForgottenHosts = append(f.ForgottenHosts, host)
 }
 
 // RunParallel runs the command sequentially, preserving input order. Tests do

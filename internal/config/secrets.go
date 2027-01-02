@@ -234,10 +234,15 @@ func writeConfigRoot(target string, root *yaml.Node) error {
 		return fmt.Errorf("failed to encode yaml: %w", err)
 	}
 
-	tmpFile := target + ".tmp"
-	f, err := os.OpenFile(tmpFile, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+	f, err := os.CreateTemp(filepath.Dir(target), filepath.Base(target)+".tmp-*")
 	if err != nil {
 		return fmt.Errorf("failed to write temporary config: %w", err)
+	}
+	tmpFile := f.Name()
+	if err := f.Chmod(0600); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmpFile)
+		return fmt.Errorf("failed to set temporary config permissions: %w", err)
 	}
 	if _, err := buf.WriteTo(f); err != nil {
 		_ = f.Close()

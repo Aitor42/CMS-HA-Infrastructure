@@ -135,3 +135,96 @@ func TestSecretsRotateRejectsInvalidNewKeyWithoutBackup(t *testing.T) {
 		t.Fatal("rejected rotate modified config.yaml")
 	}
 }
+
+func TestSecretsEncryptFindsDefaultAgePub(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Chdir(t.TempDir())
+	resetRotateFlags(t)
+
+	pub, _, err := config.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyDir := filepath.Join(home, ".config", "cms-ha")
+	if err := os.MkdirAll(keyDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(keyDir, "age.pub"), []byte(pub+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfgFile := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(cfgFile, []byte("database:\n  password: secret-val\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rootCmd.SetArgs([]string{"-c", cfgFile, "secrets", "encrypt"})
+	if err := rootCmd.Execute(); err != nil {
+		t.Fatalf("secrets encrypt failed to find ~/.config/cms-ha/age.pub: %v", err)
+	}
+	data, err := os.ReadFile(cfgFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "ENC[age,") {
+		t.Fatalf("config was not encrypted:\n%s", data)
+	}
+}
+
+func TestSecretsRotateExpandsTildeConfigPath(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	resetRotateFlags(t)
+
+	_, oldPriv, err := config.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyDir := filepath.Join(home, ".config", "cms-ha")
+	if err := os.MkdirAll(keyDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(keyDir, "age.key"), []byte(oldPriv), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfgFile := filepath.Join(home, "tilde-config.yaml")
+	if err := os.WriteFile(cfgFile, []byte("database:\n  password: secret-val\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	rootCmd.SetArgs([]string{"-c", "~/tilde-config.yaml", "secrets", "rotate"})
+	if err := rootCmd.Execute(); err != nil {
+		t.Fatalf("secrets rotate failed on tilde path: %v", err)
+	}
+}
+
+func TestConfigValidateDoesNotMutatePlaintextConfig(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	resetRotateFlags(t)
+
+	raw, err := os.ReadFile("../../../config.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	content := strings.Replace(string(raw), `password: ""`, `password: "plaintext-secret"`, 1)
+	cfgFile := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(cfgFile, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	rootCmd.SetArgs([]string{"-c", cfgFile, "config", "validate"})
+	if err := rootCmd.Execute(); err != nil {
+		t.Fatalf("config validate failed: %v", err)
+	}
+	after, err := os.ReadFile(cfgFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(after) != content {
+		t.Fatal("config validate mutated config.yaml in place")
+	}
+	if _, err := os.Stat(filepath.Join(home, ".config", "cms-ha", "age.key")); !os.IsNotExist(err) {
+		t.Fatal("config validate created an age key on disk")
+	}
+}

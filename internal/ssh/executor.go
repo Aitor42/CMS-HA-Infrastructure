@@ -19,8 +19,8 @@ import (
 // dependency (the phases already take a *libvirt.Client separately).
 type Executor interface {
 	RunCommand(ctx context.Context, host, cmd string) (stdout, stderr string, exitCode int, err error)
-	RunCommandToWriter(ctx context.Context, host, cmd string, dst io.Writer) (stdout string, exitCode int, err error)
-	RunCommandStdin(ctx context.Context, host, cmd string, stdin io.Reader, dst io.Writer) (stdout string, exitCode int, err error)
+	RunCommandToWriter(ctx context.Context, host, cmd string, dst io.Writer) (stderr string, exitCode int, err error)
+	RunCommandStdin(ctx context.Context, host, cmd string, stdin io.Reader, dst io.Writer) (stderr string, exitCode int, err error)
 	RunScript(ctx context.Context, host, script string) (string, error)
 
 	CopyFile(ctx context.Context, host, localPath, remotePath string) error

@@ -35,7 +35,7 @@ func init() {
 			"and exit non-zero if it is invalid. With --json the result is a stable object\n" +
 			"suitable for CI or other automation; no infrastructure is touched.",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg, err := loadConfig()
+			cfg, err := loadConfigReadOnly()
 			result := configValidation{Valid: err == nil, Config: configPath}
 			if err != nil {
 				result.Error = err.Error()

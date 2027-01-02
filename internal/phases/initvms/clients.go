@@ -74,8 +74,17 @@ func (p *Phase) deployCloudClientNodes(ctx context.Context) error {
 		return fmt.Errorf("generate admin password hash: %w", err)
 	}
 
+	states, err := p.lv.DomainStates(ctx)
+	if err != nil {
+		return fmt.Errorf("list domains: %w", err)
+	}
+
 	for _, node := range p.cfg.AllNodes() {
 		if node.Name == "" || node.Name == p.cfg.Nodes.Jumpstart.Name {
+			continue
+		}
+		if _, exists := states[node.Name]; exists {
+			logging.Info("VM %s already exists, skipping cloud-init seed regeneration and creation", node.Name)
 			continue
 		}
 		detail, nets, _, err := hypervisor.ClientVMDefinition(ctx, p.cfg, p.lv, node.Name)

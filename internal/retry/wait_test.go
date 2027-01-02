@@ -43,3 +43,31 @@ func TestWaitStopsOnCancellation(t *testing.T) {
 		t.Fatal("Wait returned true for a cancelled context")
 	}
 }
+
+func TestWaitEnforcesWallClockTimeoutWithSlowPredicate(t *testing.T) {
+	calls := 0
+	start := time.Now()
+	if Wait(t.Context(), 50*time.Millisecond, 5*time.Millisecond, func() bool {
+		calls++
+		time.Sleep(35 * time.Millisecond)
+		return false
+	}) {
+		t.Fatal("Wait returned true for failing predicate")
+	}
+	elapsed := time.Since(start)
+	// Without Config.Timeout, 12 attempts * 40ms would take ~480ms.
+	if elapsed > 200*time.Millisecond {
+		t.Fatalf("Wait took %s (calls=%d), exceeded 50ms wall-clock budget by >4x", elapsed, calls)
+	}
+}
+
+func TestWaitZeroTimeoutProbesOnce(t *testing.T) {
+	calls := 0
+	Wait(t.Context(), 0, 50*time.Millisecond, func() bool {
+		calls++
+		return false
+	})
+	if calls != 1 {
+		t.Fatalf("calls = %d, want 1 when timeout <= 0", calls)
+	}
+}

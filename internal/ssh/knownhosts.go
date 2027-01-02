@@ -37,6 +37,13 @@ func RemoveHostsFromKnownHosts(knownHostsPath string, hosts []string) error {
 			continue
 		}
 		hostPart := fields[0]
+		// Preserve @revoked (compromised key blacklists) and @cert-authority
+		// (SSH CA trust anchors) lines untouched: stripping them would weaken
+		// host-key revocation or remove operator CA entries.
+		if strings.HasPrefix(hostPart, "@") {
+			newLines = append(newLines, line)
+			continue
+		}
 		match := false
 		for _, host := range hosts {
 			if host != "" && hostMatchesHost(hostPart, host) {
@@ -53,11 +60,8 @@ func RemoveHostsFromKnownHosts(knownHostsPath string, hosts []string) error {
 }
 
 // hostMatchesHost reports whether a known_hosts host token (which may list
-// several hosts, optionally prefixed with a marker and optionally bracketed
-// with a port) refers to target.
+// several hosts, optionally bracketed with a port) refers to target.
 func hostMatchesHost(hostToken, target string) bool {
-	hostToken = strings.TrimPrefix(hostToken, "@cert-authority ")
-	hostToken = strings.TrimPrefix(hostToken, "@revoked ")
 	parts := strings.Split(hostToken, ",")
 	for _, p := range parts {
 		p = strings.TrimSpace(p)

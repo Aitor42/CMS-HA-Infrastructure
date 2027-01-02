@@ -86,6 +86,16 @@ func (p *Phase) cleanKnownHosts(ips []string) error {
 			firstErr = err
 		}
 	}
+	// Also drop every cleaned host from the active pool's in-memory TOFU
+	// verifier and cached connections, otherwise the already-loaded callback
+	// keeps rejecting re-provisioned VMs.
+	if p.pool != nil {
+		for _, ip := range ips {
+			if ip != "" {
+				p.pool.ForgetHost(ip)
+			}
+		}
+	}
 	return firstErr
 }
 
