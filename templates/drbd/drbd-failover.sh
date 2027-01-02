@@ -54,7 +54,7 @@ local_k8s_node() {
   local short="${HOSTNAME%%.*}"
   kubectl get nodes --request-timeout=3s -o jsonpath='{.items[*].metadata.name}' 2>/dev/null \
     | tr ' ' '\n' \
-    | awk -v h="$short" 'NF { n=$0; sub(/\..*/, "", n); if (n == h) { print $0; exit } }'
+    | awk -v h="$short" 'NF && !found { n=$0; sub(/\..*/, "", n); if (n == h) { print $0; found=1 } }'
 }
 
 case "${1:-status}" in
@@ -66,6 +66,19 @@ case "${1:-status}" in
     if ! drbdadm status "$RESOURCE" > /dev/null 2>&1; then
       echo "  ✗ ERROR: DRBD resource '$RESOURCE' is not active on this node"
       echo "  Run first: drbdadm up $RESOURCE"
+      exit 1
+    fi
+
+    # Refuse promotion if DRBD is in StandAlone (diverged/split-brain) or the
+    # peer already reports Primary.
+    CSTATE=$(drbdadm cstate "$RESOURCE" 2>/dev/null || true)
+    ROLE_PAIR=$(drbdadm role "$RESOURCE" 2>/dev/null || true)
+    PEER_ROLE=""
+    if [[ "$ROLE_PAIR" == */* ]]; then
+      PEER_ROLE="${ROLE_PAIR#*/}"
+    fi
+    if [ "$CSTATE" = "StandAlone" ] || [ "$PEER_ROLE" = "Primary" ]; then
+      echo "  ✗ ERROR: refusing to promote '$RESOURCE' in split-brain/dual-primary state (role=$ROLE_PAIR, cstate=$CSTATE)"
       exit 1
     fi
 
@@ -90,13 +103,17 @@ case "${1:-status}" in
       fi
     fi
     echo "  ✔ Verified DRBD filesystem mounted at $MOUNT_POINT"
+    # DRBD is Primary and its writable filesystem is verified; do not let a
+    # transient Kubernetes API hiccup below (e.g. post-fence etcd election)
+    # trigger withdraw_storage and scale MariaDB down.
+    trap - EXIT
 
     # Label local node as the active primary and clear stale labels from every
     # other master.
     export KUBECONFIG="${KUBECONFIG:-/etc/rancher/k3s/k3s.yaml}"
     if command -v kubectl &>/dev/null && [ -f "$KUBECONFIG" ]; then
       echo "  [+] Updating availability labels in Kubernetes..."
-      LOCAL_NODE=$(local_k8s_node)
+      LOCAL_NODE=$(local_k8s_node || true)
       if [ -z "$LOCAL_NODE" ]; then
         echo "  ! $(hostname) is not registered as a Kubernetes node yet; skipping label and pod reschedule."
       else
@@ -149,7 +166,7 @@ case "${1:-status}" in
     trap restart_watchdog EXIT
 
     # Scale down MariaDB pod before unmounting to release storage locks
-    if command -v kubectl &>/dev/null; then
+    if command -v kubectl &>/dev/null && [ -f "$KUBECONFIG" ]; then
       echo "  [+] Scaling down MariaDB pod..."
       kubectl scale statefulset mariadb -n cms --replicas=0 2>/dev/null || true
       # A fixed sleep is not enough: the default termination grace period is
@@ -161,7 +178,7 @@ case "${1:-status}" in
         sleep 2
       done
       echo "  [+] Removing Kubernetes labels..."
-      LOCAL_NODE=$(local_k8s_node)
+      LOCAL_NODE=$(local_k8s_node || true)
       if [ -n "$LOCAL_NODE" ]; then
         kubectl label node "$LOCAL_NODE" drbd-status- 2>/dev/null || true
       fi

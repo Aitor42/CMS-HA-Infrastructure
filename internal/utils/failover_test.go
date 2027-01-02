@@ -325,6 +325,10 @@ func TestDRBDFailoverShutsDownCurrentPrimary(t *testing.T) {
 			return "Primary/Secondary\n", "", 0, nil
 		case cmd == "drbdadm role cms_data" && host == m2.IP:
 			return "Primary/Secondary\n", "", 0, nil
+		case cmd == "drbdadm dstate cms_data":
+			return "UpToDate/UpToDate\n", "", 0, nil
+		case cmd == "drbdadm cstate cms_data":
+			return "Connected\n", "", 0, nil
 		case cmd == "systemctl is-active --quiet drbd-failover-watchdog":
 			return "", "", 0, nil
 		case cmd == mariadbPodQuery && host == m2.IP:
@@ -723,6 +727,10 @@ func TestFailoverRunRequireAllPassesFullTopology(t *testing.T) {
 				return "Primary/Secondary", "", 0, nil
 			}
 			return "Secondary/Primary", "", 0, nil
+		case "drbdadm dstate cms_data":
+			return "UpToDate/UpToDate", "", 0, nil
+		case "drbdadm cstate cms_data":
+			return "Connected", "", 0, nil
 		case mariadbPodQuery:
 			return cfg.Nodes.Masters[primary].Name + " Running True", "", 0, nil
 		case "ip -4 -o addr show":
@@ -848,4 +856,86 @@ func TestFailoverRunResultsFileErrors(t *testing.T) {
 			t.Fatalf("temporary results not cleaned up: %v, %v", entries, err)
 		}
 	})
+}
+
+func TestRequireDRBDPreflightRejectsMidResyncPair(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		dstate string
+		cstate string
+	}{
+		{"inconsistent secondary", "UpToDate/Inconsistent\n", "SyncSource\n"},
+		{"disconnected peer", "UpToDate/DUnknown\n", "WFConnection\n"},
+		{"standalone", "UpToDate/DUnknown\n", "StandAlone\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := failoverConfig()
+			m1, m2 := cfg.Nodes.Masters[0], cfg.Nodes.Masters[1]
+			ft := newTester(cfg, newFakeDomain(m1.Name, m2.Name), func(_ context.Context, host, cmd string) (string, string, int, error) {
+				switch cmd {
+				case "systemctl is-active --quiet drbd-failover-watchdog":
+					return "", "", 0, nil
+				case mariadbPodQuery:
+					return m1.Name + " Running True\n", "", 0, nil
+				case "drbdadm dstate cms_data":
+					return tc.dstate, "", 0, nil
+				case "drbdadm cstate cms_data":
+					return tc.cstate, "", 0, nil
+				}
+				return "", "", 1, fmt.Errorf("unexpected command %q on %s", cmd, host)
+			})
+			if err := ft.requireDRBDPreflight(t.Context(), m1, m2); err == nil {
+				t.Fatalf("requireDRBDPreflight(%s) = nil, want refusal before killing sole UpToDate primary", tc.name)
+			}
+		})
+	}
+}
+
+func TestRestoreNodeStartsVMEvenWhenContextCancelled(t *testing.T) {
+	cfg := failoverConfig()
+	node := cfg.Nodes.CMSFrontends[0]
+	domain := newFakeDomain(node.Name)
+	domain.states[node.Name] = "shut off"
+	// Make fake libvirt honor ctx cancellation like real exec.CommandContext.
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	startedCtxErr := error(nil)
+	ft := &FailoverTester{
+		cfg: cfg,
+		ssh: &testutil.FakeExecutor{RunFunc: func(context.Context, string, string) (string, string, int, error) {
+			return "", "", 1, context.Canceled
+		}},
+		libvirt: &ctxCheckingDomainController{
+			fakeDomainController: domain,
+			onStart: func(c context.Context) {
+				startedCtxErr = c.Err()
+			},
+		},
+		reachable:      func(context.Context, string, string) bool { return true },
+		reachableHTTPS: func(context.Context, string, string) bool { return true },
+	}
+
+	_ = ft.restoreNode(ctx, node)
+	if !domain.hasCall("start:" + node.Name) {
+		t.Fatalf("calls = %v, want Start even on cancelled ctx", domain.calls)
+	}
+	if startedCtxErr != nil {
+		t.Fatalf("libvirt.Start received cancelled context: %v", startedCtxErr)
+	}
+}
+
+type ctxCheckingDomainController struct {
+	*fakeDomainController
+	onStart func(context.Context)
+}
+
+func (c *ctxCheckingDomainController) Start(ctx context.Context, name string) error {
+	if c.onStart != nil {
+		c.onStart(ctx)
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return c.fakeDomainController.Start(ctx, name)
 }

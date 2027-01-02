@@ -109,3 +109,21 @@ func TestWaitForReplicationAcceptsAnInProgressSync(t *testing.T) {
 		t.Fatalf("waitForReplication() rejected an in-progress sync: %v", err)
 	}
 }
+
+func TestWaitForReplicationAcceptsDRBD9SyncSource(t *testing.T) {
+	old := replicationWait
+	replicationWait = retry.Config{MaxAttempts: 1, Interval: time.Millisecond, Timeout: time.Second}
+	t.Cleanup(func() { replicationWait = old })
+
+	fake := &testutil.FakeExecutor{
+		RunFunc: func(_ context.Context, _ string, _ string) (string, string, int, error) {
+			return "cms_data role:Primary\n  disk:UpToDate\n  master2 role:Secondary\n    replication:SyncSource peer-disk:Inconsistent done:42.10\n", "", 0, nil
+		},
+	}
+	phase := &Phase{cfg: &config.Config{}, pool: fake}
+	node := config.NodeDetail{Name: "master1", IP: "192.168.10.11"}
+
+	if err := phase.waitForReplication(t.Context(), node); err != nil {
+		t.Fatalf("waitForReplication() rejected DRBD 9 SyncSource resync: %v", err)
+	}
+}
