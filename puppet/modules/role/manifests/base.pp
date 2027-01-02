@@ -125,9 +125,10 @@ class role::base {
     require => Package['openssh-server'],
   }
 
-  service { 'sshd':
+  service { 'ssh':
     ensure  => running,
     enable  => true,
+    alias   => 'sshd',
     require => Package['openssh-server'],
   }
 

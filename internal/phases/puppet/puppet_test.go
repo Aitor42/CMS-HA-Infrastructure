@@ -597,7 +597,7 @@ func TestUploadPuppetCodeWritesTheGeneratedPrometheusConfig(t *testing.T) {
 	if err := p.uploadPuppetCode(context.Background(), "192.168.10.10"); err != nil {
 		t.Fatalf("uploadPuppetCode() = %v", err)
 	}
-	const remote = "/etc/puppetlabs/code/environments/production/modules/role/files/prometheus/prometheus.yml"
+	const remote = "/etc/puppetlabs/code/environments/production.staging/modules/role/files/prometheus/prometheus.yml"
 	content, ok := fake.Files["192.168.10.10"][remote]
 	if !ok {
 		t.Fatalf("uploadPuppetCode() did not write %s", remote)
@@ -838,7 +838,7 @@ func TestManifestsOnlyLookUpHieraKeysThePhaseGenerates(t *testing.T) {
 	}
 }
 
-func TestUploadPuppetCodeClearsStaleCodeAndChecksPermissions(t *testing.T) {
+func TestUploadPuppetCodeStagesAndSwapsAtomically(t *testing.T) {
 	t.Chdir("../../..")
 	fake := &testutil.FakeExecutor{}
 	p := &Phase{cfg: puppetTestConfig(), pool: fake}
@@ -846,10 +846,12 @@ func TestUploadPuppetCodeClearsStaleCodeAndChecksPermissions(t *testing.T) {
 		t.Fatalf("uploadPuppetCode() = %v", err)
 	}
 	for _, want := range []string{
-		"mkdir -p /etc/puppetlabs/code/environments/production",
-		"find /etc/puppetlabs/code/environments/production -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +",
-		"chown -R puppet:puppet",
-		"test -f /etc/puppetlabs/code/environments/production/manifests/site.pp",
+		"install -d -m 0755 -o root -g puppet /etc/puppetlabs/code/environments",
+		"install -d -m 0700 -o root -g root -- /etc/puppetlabs/code/environments/production.staging",
+		"chown -R root:puppet /etc/puppetlabs/code/environments/production.staging",
+		"chmod -R u=rwX,g=rX,o= /etc/puppetlabs/code/environments/production.staging",
+		"test -f /etc/puppetlabs/code/environments/production.staging/manifests/site.pp",
+		"mv -- /etc/puppetlabs/code/environments/production.staging /etc/puppetlabs/code/environments/production",
 	} {
 		found := false
 		for _, command := range fake.Commands {
@@ -864,6 +866,19 @@ func TestUploadPuppetCodeClearsStaleCodeAndChecksPermissions(t *testing.T) {
 	}
 }
 
+func TestUploadPuppetCodeRejectsMissingLocalDirBeforeTouchingRemote(t *testing.T) {
+	t.Chdir(t.TempDir())
+	fake := &testutil.FakeExecutor{}
+	p := &Phase{cfg: puppetTestConfig(), pool: fake}
+	err := p.uploadPuppetCode(context.Background(), "192.168.10.10")
+	if err == nil || !strings.Contains(err.Error(), "local puppet directory not found") {
+		t.Fatalf("uploadPuppetCode() = %v, want missing local puppet dir error", err)
+	}
+	if len(fake.Commands) != 0 {
+		t.Errorf("uploadPuppetCode() ran %d remote commands before checking local dir", len(fake.Commands))
+	}
+}
+
 func TestUploadPuppetCodeFailsWhenRemoteSetupFails(t *testing.T) {
 	t.Chdir("../../..")
 	tests := []struct {
@@ -871,9 +886,9 @@ func TestUploadPuppetCodeFailsWhenRemoteSetupFails(t *testing.T) {
 		cmd  string
 		want string
 	}{
-		{"mkdir", "mkdir -p", "create remote code directory"},
-		{"clear", "find /etc/puppetlabs", "clear remote code directory"},
-		{"chown", "chown -R puppet:puppet", "secure/verify remote code"},
+		{"stage", "install -d -m 0700 -o root -g root -- /etc/puppetlabs/code/environments/production.staging", "prepare remote staging directory"},
+		{"chown", "chown -R root:puppet", "secure/verify remote code"},
+		{"swap", "mv -- /etc/puppetlabs/code/environments/production.staging", "activate staged puppet code"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -887,6 +902,72 @@ func TestUploadPuppetCodeFailsWhenRemoteSetupFails(t *testing.T) {
 			if err := p.uploadPuppetCode(context.Background(), "192.168.10.10"); err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("uploadPuppetCode() = %v, want an error containing %q", err, tc.want)
 			}
+			if tc.name != "stage" {
+				cleaned := false
+				for _, c := range fake.Commands {
+					if c.Cmd == "rm -rf -- /etc/puppetlabs/code/environments/production.staging" {
+						cleaned = true
+						break
+					}
+				}
+				if !cleaned {
+					t.Errorf("%s failure did not clean up staging directory", tc.name)
+				}
+			}
 		})
+	}
+}
+
+func TestRunFirstCatalogStopsDaemonBeforeSSLResetAndUsesCertnameFallback(t *testing.T) {
+	var attempts atomic.Int32
+	fake := &testutil.FakeExecutor{
+		RunFunc: func(_ context.Context, host, cmd string) (string, string, int, error) {
+			if host == "10.20.0.101" && strings.Contains(cmd, "puppet agent -t") {
+				if attempts.Add(1) == 1 {
+					return "", "certificate verify failed", 1, nil
+				}
+				return "", "", 0, nil
+			}
+			return "", "", 0, nil
+		},
+	}
+	p := &Phase{cfg: puppetTestConfig(), pool: fake}
+	// Node without FQDN must still run ca clean using its short Name certname.
+	nodes := []config.NodeSpec{{Name: "web1", IP: "10.20.0.101"}}
+	if err := p.runFirstCatalog(context.Background(), nodes); err != nil {
+		t.Fatalf("runFirstCatalog: %v", err)
+	}
+	resetIdx := -1
+	cleanIdx := -1
+	for i, c := range fake.Commands {
+		if c.Host == "10.20.0.101" && strings.Contains(c.Cmd, "systemctl stop puppet") && strings.Contains(c.Cmd, "rm -rf /etc/puppetlabs/puppet/ssl") {
+			resetIdx = i
+		}
+		if c.Host == "10.10.0.10" && strings.Contains(c.Cmd, "puppetserver ca clean --certname 'web1'") {
+			cleanIdx = i
+		}
+	}
+	if resetIdx < 0 {
+		t.Error("runFirstCatalog did not stop puppet daemon before removing SSL directory")
+	}
+	if cleanIdx < 0 {
+		t.Error("runFirstCatalog did not run ca clean for FQDN-less node using Name certname")
+	}
+	if resetIdx >= 0 && cleanIdx >= 0 && resetIdx > cleanIdx {
+		t.Errorf("SSL reset (%d) must happen BEFORE ca clean (%d) so running daemon cannot re-sign old key", resetIdx, cleanIdx)
+	}
+}
+
+func TestRunFirstCatalogShortCircuitsOnCancelledContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	fake := &testutil.FakeExecutor{}
+	p := &Phase{cfg: puppetTestConfig(), pool: fake}
+	nodes := []config.NodeSpec{{Name: "web1", IP: "10.20.0.101"}}
+	if err := p.runFirstCatalog(ctx, nodes); err == nil {
+		t.Fatal("expected cancelled context error")
+	}
+	if len(fake.Commands) != 0 {
+		t.Errorf("runFirstCatalog ran %d commands on already-cancelled context", len(fake.Commands))
 	}
 }

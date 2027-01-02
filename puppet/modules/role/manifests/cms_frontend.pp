@@ -56,7 +56,7 @@ class role::cms_frontend {
   # leave Apache serving the vulnerable code. flock keeps concurrent runs of
   # this exec from overlapping.
   exec { 'apt-get-update-cms-frontend':
-    command => '/usr/bin/flock -w 600 /var/lib/dpkg/lock-frontend /usr/bin/apt-get update',
+    command => '/usr/bin/apt-get -o DPkg::Lock::Timeout=120 update',
     unless  => "/bin/bash -c 'ok=1; for p in php8.3-cli php8.3-common libapache2-mod-php8.3; do v=\$(/usr/bin/dpkg-query -W \"\$p\" 2>/dev/null | /usr/bin/cut -f2); if [ -z \"\$v\" ] || ! /usr/bin/dpkg --compare-versions \"\$v\" ge \"${php_patched_version}\"; then ok=0; fi; done; [ \"\$ok\" = 1 ]'",
   }
 
@@ -282,17 +282,28 @@ class role::cms_frontend {
   }
 
   # ---------------------------------------------------------------------------
-  # WORDPRESS — Download and extract (idempotent via creates guard)
+  # WORDPRESS — Download, extract and deploy from a root-owned 0700 stage dir
   # ---------------------------------------------------------------------------
+  # Never stage or extract WordPress inside world-writable /tmp as root:
+  # staging inside 0700 root:root /var/lib/cms-ha with --no-same-owner /
+  # --no-same-permissions blocks local tar/symlink privilege escalation, and
+  # checking the root-owned sentinel prevents www-data from re-triggering deploys.
+  file { '/var/lib/cms-ha':
+    ensure => directory,
+    owner  => 'root',
+    group  => 'root',
+    mode   => '0700',
+  }
+
   exec { 'wordpress-download':
-    command => '/bin/rm -f /tmp/wordpress-latest.tar.gz && /usr/bin/wget -q --timeout=30 --tries=3 -O /tmp/wordpress-latest.tar.gz https://wordpress.org/latest.tar.gz',
-    unless  => '/bin/tar -tzf /tmp/wordpress-latest.tar.gz >/dev/null 2>&1',
-    require => Package['wget'],
+    command => '/bin/rm -f /var/lib/cms-ha/wordpress-latest.tar.gz && /usr/bin/wget -q --timeout=30 --tries=3 -O /var/lib/cms-ha/wordpress-latest.tar.gz https://wordpress.org/latest.tar.gz',
+    unless  => '/usr/bin/test -f /var/lib/cms-ha/wordpress-deployed || /usr/bin/test -f /var/www/html/wp-config-sample.php || /bin/tar -tzf /var/lib/cms-ha/wordpress-latest.tar.gz >/dev/null 2>&1',
+    require => [Package['wget'], File['/var/lib/cms-ha']],
   }
 
   exec { 'wordpress-extract':
-    command => '/bin/tar -xzf /tmp/wordpress-latest.tar.gz -C /tmp/',
-    creates => '/tmp/wordpress/wp-config-sample.php',
+    command => '/bin/rm -rf /var/lib/cms-ha/wordpress && /bin/tar --no-same-owner --no-same-permissions -xzf /var/lib/cms-ha/wordpress-latest.tar.gz -C /var/lib/cms-ha/',
+    unless  => '/usr/bin/test -f /var/lib/cms-ha/wordpress-deployed || /usr/bin/test -f /var/www/html/wp-config-sample.php || /usr/bin/test -f /var/lib/cms-ha/wordpress/wp-config-sample.php',
     require => Exec['wordpress-download'],
   }
 
@@ -300,9 +311,11 @@ class role::cms_frontend {
   # directory is an NFS mount and wp-config.php contains generated secrets;
   # a re-run of this resource must not wipe either of them.
   exec { 'wordpress-deploy':
-    command => '/bin/cp -a /tmp/wordpress/. /var/www/html/ && \
-                /bin/chown -R www-data:www-data /var/www/html/',
-    creates => '/var/www/html/wp-config-sample.php',
+    command => '/bin/cp -a /var/lib/cms-ha/wordpress/. /var/www/html/ && \
+                /bin/chown -R www-data:www-data /var/www/html/ && \
+                /bin/rm -rf /var/lib/cms-ha/wordpress /var/lib/cms-ha/wordpress-latest.tar.gz && \
+                /usr/bin/touch /var/lib/cms-ha/wordpress-deployed',
+    unless  => '/usr/bin/test -f /var/lib/cms-ha/wordpress-deployed || /usr/bin/test -f /var/www/html/wp-config-sample.php',
     require => Exec['wordpress-extract'],
   }
 

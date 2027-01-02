@@ -142,6 +142,7 @@ func (p *Phase) runFirstCatalog(ctx context.Context, nodes []config.NodeSpec) er
 	}
 	var errs []string
 	var mu sync.Mutex
+	var caCleanMu sync.Mutex
 	jumpstartIP := p.cfg.Nodes.Jumpstart.IP
 	server := p.jumpstartServerName()
 	cmd := firstCatalogCommand(server)
@@ -161,25 +162,34 @@ func (p *Phase) runFirstCatalog(ctx context.Context, nodes []config.NodeSpec) er
 	var wg sync.WaitGroup
 
 	runNode := func(spec config.NodeSpec) {
+		if ctx.Err() != nil {
+			return
+		}
 		logging.Info("Applying Puppet catalog on %s (%s)...", spec.Name, spec.IP)
 
 		nodeCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 		defer cancel()
 		stdout, stderr, code, err := p.pool.RunCommand(nodeCtx, spec.IP, cmd)
 
-		// Self-healing: remove the stale client certificate and its server
-		// record, then retry once. This covers both a private-key mismatch
-		// and the signature/verify failures left by a partial CA rotation.
-		if code != 0 && isPuppetSSLResetError(stdout, stderr) {
-			logging.Warn("Stale Puppet SSL state detected on %s (%s). Performing self-healing reset...", spec.Name, spec.FQDN)
-			if spec.FQDN != "" {
-				cleanCmd := fmt.Sprintf("puppetserver ca clean --certname %s", shell.Quote(spec.FQDN))
-				if _, cleanStderr, cleanCode, cleanErr := p.pool.RunCommand(nodeCtx, jumpstartIP, cleanCmd); cleanErr != nil || cleanCode != 0 {
-					logging.Warn("Could not clean Puppet certificate for %s on jumpstart (exit %d): %v %s", spec.FQDN, cleanCode, cleanErr, logging.Tail(cleanStderr, 5))
-				}
-			}
-			if _, resetStderr, resetCode, resetErr := p.pool.RunCommand(nodeCtx, spec.IP, "rm -rf /etc/puppetlabs/puppet/ssl /etc/puppet/ssl"); resetErr != nil || resetCode != 0 {
+		// Self-healing: stop the daemon and wipe the stale client SSL directory
+		// FIRST so the running agent cannot auto-sign a new cert with its old
+		// key right after `ca clean`, then clean the server record under a lock
+		// and retry once.
+		if code != 0 && nodeCtx.Err() == nil && isPuppetSSLResetError(stdout, stderr) {
+			certname := certnameForSpec(spec)
+			logging.Warn("Stale Puppet SSL state detected on %s (%s). Performing self-healing reset...", spec.Name, certname)
+			resetCmd := "systemctl stop puppet 2>/dev/null || true; rm -rf /etc/puppetlabs/puppet/ssl /etc/puppet/ssl"
+			if _, resetStderr, resetCode, resetErr := p.pool.RunCommand(nodeCtx, spec.IP, resetCmd); resetErr != nil || resetCode != 0 {
 				logging.Warn("Could not remove stale Puppet SSL directory on %s (exit %d): %v %s", spec.IP, resetCode, resetErr, logging.Tail(resetStderr, 5))
+			}
+			if certname != "" {
+				cleanCmd := fmt.Sprintf("puppetserver ca clean --certname %s", shell.Quote(certname))
+				caCleanMu.Lock()
+				_, cleanStderr, cleanCode, cleanErr := p.pool.RunCommand(nodeCtx, jumpstartIP, cleanCmd)
+				caCleanMu.Unlock()
+				if cleanErr != nil || cleanCode != 0 {
+					logging.Warn("Could not clean Puppet certificate for %s on jumpstart (exit %d): %v %s", certname, cleanCode, cleanErr, logging.Tail(cleanStderr, 5))
+				}
 			}
 			stdout, stderr, code, err = p.pool.RunCommand(nodeCtx, spec.IP, cmd)
 		}
@@ -198,18 +208,29 @@ func (p *Phase) runFirstCatalog(ctx context.Context, nodes []config.NodeSpec) er
 		go func() {
 			defer wg.Done()
 			for spec := range jobs {
+				if ctx.Err() != nil {
+					continue
+				}
 				runNode(spec)
 			}
 		}()
 	}
+feedLoop:
 	for _, spec := range ordered {
-		jobs <- spec
+		select {
+		case <-ctx.Done():
+			break feedLoop
+		case jobs <- spec:
+		}
 	}
 	close(jobs)
 	wg.Wait()
 
 	if len(errs) > 0 {
 		return fmt.Errorf("failed catalog run on some nodes:\n%s", strings.Join(errs, "\n"))
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	return nil
 }

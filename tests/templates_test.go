@@ -390,7 +390,7 @@ func TestTemplates_PuppetRolesReadTopologyFromHiera(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to read puppet/data/common.yaml: %v", err)
 	}
-	var data map[string]string
+	var data map[string]any
 	if err := yaml.Unmarshal(raw, &data); err != nil {
 		t.Fatalf("puppet/data/common.yaml is not valid YAML: %v", err)
 	}
@@ -405,9 +405,12 @@ func TestTemplates_PuppetRolesReadTopologyFromHiera(t *testing.T) {
 		"cms_ha::storage_ip",
 		"cms_ha::hosts_content",
 	} {
-		if data[key] == "" {
-			t.Errorf("puppet/data/common.yaml is missing %s", key)
+		if s, ok := data[key].(string); !ok || s == "" {
+			t.Errorf("puppet/data/common.yaml is missing string %s", key)
 		}
+	}
+	if ips, ok := data["cms_ha::cms_frontend_ips"].([]any); !ok || len(ips) == 0 {
+		t.Errorf("puppet/data/common.yaml is missing non-empty list cms_ha::cms_frontend_ips")
 	}
 
 	lookups := map[string][]string{

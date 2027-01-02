@@ -26,14 +26,19 @@ def php_string(value):
 def write_config(content):
     fd, temp_path = tempfile.mkstemp(dir=os.path.dirname(WP_CONFIG), prefix=".wp-config-")
     try:
+        os.fchmod(fd, 0o640)
+        os.fchown(fd, 0, grp.getgrnam("www-data").gr_gid)
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
             stream.write(content)
-        os.chmod(temp_path, 0o640)
-        os.chown(temp_path, 0, grp.getgrnam("www-data").gr_gid)
         os.replace(temp_path, WP_CONFIG)
     finally:
         if os.path.exists(temp_path):
             os.unlink(temp_path)
+
+
+# Matches a PHP single- or double-quoted string literal, respecting backslash
+# escapes so values containing `);` are never truncated mid-literal.
+PHP_STRING_LITERAL = r"(?:'(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\")"
 
 
 def configure_db_identity(key, value, check_only=False):
@@ -42,7 +47,7 @@ def configure_db_identity(key, value, check_only=False):
     with open(WP_CONFIG, encoding="utf-8") as stream:
         content = stream.read()
     pattern = re.compile(
-        r"define\s*\(\s*(['\"])" + re.escape(key) + r"\1\s*,\s*.*?\s*\);",
+        r"define\s*\(\s*(['\"])" + re.escape(key) + r"\1\s*,\s*" + PHP_STRING_LITERAL + r"\s*\)\s*;",
         re.S,
     )
     replacement = "define( '" + key + "', " + php_string(value) + " );"
@@ -60,7 +65,10 @@ def configure_db(check_only=False):
     password = read_facts()["database_password"]
     with open(WP_CONFIG, encoding="utf-8") as stream:
         content = stream.read()
-    pattern = re.compile(r"define\s*\(\s*(['\"]DB_PASSWORD['\"])\s*,\s*.*?\s*\);", re.S)
+    pattern = re.compile(
+        r"define\s*\(\s*(['\"])DB_PASSWORD\1\s*,\s*" + PHP_STRING_LITERAL + r"\s*\)\s*;",
+        re.S,
+    )
     replacement = "define( 'DB_PASSWORD', " + php_string(password) + " );"
     # A callable replacement prevents re.sub from interpreting backslashes in
     # the escaped PHP password as replacement-group syntax.
@@ -109,7 +117,7 @@ def configure_db_host(check_only=False):
     updated, count = block_pattern.subn(lambda _match: replacement, content, count=1)
     if count == 0:
         localhost_pattern = re.compile(
-            r"define\s*\(\s*(['\"])DB_HOST\1\s*,\s*.*?\s*\);",
+            r"define\s*\(\s*(['\"])DB_HOST\1\s*,\s*" + PHP_STRING_LITERAL + r"\s*\)\s*;",
             re.S,
         )
         updated, count = localhost_pattern.subn(lambda _match: replacement, content, count=1)

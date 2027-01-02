@@ -91,7 +91,7 @@ class role::storage {
   $cms_frontend_ips.each |$ip| {
     exec { "ufw-storage-nfs-${ip}":
       command => "/usr/sbin/ufw allow from ${ip} to any port 2049 proto tcp comment \"NFSv4 CMS frontend ${ip}\"",
-      unless  => "/usr/sbin/ufw status | /usr/bin/grep -E '^2049/tcp[[:space:]]+ALLOW[[:space:]]' | /usr/bin/grep -Fq ' ${ip} '",
+      unless  => "/usr/sbin/ufw status | /usr/bin/grep -E '^2049/tcp[[:space:]]+ALLOW[[:space:]]' | /usr/bin/sed 's/$/ /' | /usr/bin/grep -Fq ' ${ip} '",
       require => Exec['ufw-enable'],
     }
   }
@@ -103,7 +103,7 @@ class role::storage {
   $legacy_nfs_rules.each |$port, $arguments| {
     exec { "ufw-storage-remove-legacy-${port}":
       command => "/usr/sbin/ufw --force delete allow from ${main_cidr} to any port ${arguments}",
-      onlyif  => "/usr/sbin/ufw status | /usr/bin/grep -E '^${port}[[:space:]]+ALLOW[[:space:]]' | /usr/bin/grep -Fq ' ${main_cidr} '",
+      onlyif  => "/usr/sbin/ufw status | /usr/bin/grep -E '^${port}[[:space:]]+ALLOW[[:space:]]' | /usr/bin/sed 's/$/ /' | /usr/bin/grep -Fq ' ${main_cidr} '",
       require => $nfs_firewall_rules,
     }
   }

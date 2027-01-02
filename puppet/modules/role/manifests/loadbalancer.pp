@@ -18,7 +18,7 @@ class role::loadbalancer (
   String $vip            = '192.168.20.100',
   String $master_ip      = '192.168.20.103',
   String $backup_ip      = '192.168.20.104',
-  String $vrrp_auth_pass = 'cmshakeep',
+  String $vrrp_auth_pass = 'cmshavip',
 ) {
 
   include role::base
@@ -75,19 +75,21 @@ class role::loadbalancer (
   # bash a `case  in amd64)` syntax error).
   # lint:ignore:single_quote_string_with_variables
   exec { 'install-step-cli':
-    command => '/bin/bash -c \'set -e; \
+    command => '/bin/bash -c \'set -euo pipefail; \
       ARCH=$(dpkg --print-architecture); \
       case $ARCH in amd64) SHA=dbea61cba1854e07625d8f064d83441c7f9232edd9440bc08a78614dcc8232fc ;; \
         arm64) SHA=04e93161210667587e5f5c966a46ce09b15a7acca9c1b263fd0d639be72ba670 ;; \
         *) echo unsupported architecture: $ARCH >&2; exit 1 ;; esac; \
+      tmpdir=$(mktemp -d); trap "rm -rf $tmpdir" EXIT; \
       wget -q --tries=5 --timeout=30 --waitretry=5 --retry-connrefused \
-        https://github.com/smallstep/cli/releases/download/v0.31.0/step-cli_0.31.0-1_${ARCH}.deb -O /tmp/step-cli.deb; \
-      echo $SHA  /tmp/step-cli.deb | sha256sum -c -; \
-      dpkg -i /tmp/step-cli.deb || apt-get install -f -y; rm -f /tmp/step-cli.deb; test -x /usr/bin/step\'',
+        https://github.com/smallstep/cli/releases/download/v0.31.0/step-cli_0.31.0-1_${ARCH}.deb -O "$tmpdir/step-cli.deb"; \
+      echo "$SHA  $tmpdir/step-cli.deb" | sha256sum -c -; \
+      dpkg -i "$tmpdir/step-cli.deb" || DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 install -f -y; \
+      test -x /usr/bin/step\'',
     creates => '/usr/bin/step',
     path    => ['/usr/bin', '/bin', '/usr/sbin', '/sbin'],
     timeout => 300,
-    require => Package['nginx'],
+    require => [Package['nginx'], Package['wget']],
   }
   # lint:endignore
 
@@ -223,7 +225,7 @@ class role::loadbalancer (
     ensure  => file,
     owner   => 'root',
     group   => 'root',
-    mode    => '0644',
+    mode    => '0600',
     content => @("KEEPALIVED"),
       # Managed by Puppet (role::loadbalancer). Do not edit by hand.
       vrrp_script chk_nginx {
@@ -362,8 +364,8 @@ class role::loadbalancer (
   # rejected ("ERROR: Unsupported protocol '112'") and the catalog fails; the
   # supported spelling renders in `ufw status` as "<cidr>/vrrp".
   exec { 'ufw-lb-vrrp':
-    command => "/usr/sbin/ufw allow from ${main_cidr} proto vrrp comment \"keepalived VRRP\"",
-    unless  => '/usr/sbin/ufw status | /usr/bin/grep -q "vrrp"',
+    command => "/usr/sbin/ufw allow from ${lb_peer} proto vrrp comment \"keepalived VRRP\"",
+    unless  => "/usr/sbin/ufw status | /usr/bin/grep -E 'vrrp.*ALLOW' | /usr/bin/sed 's/$/ /' | /usr/bin/grep -Fq ' ${lb_peer} '",
     require => Exec['ufw-enable'],
   }
 }

@@ -9,6 +9,9 @@ cms_ha::main_cidr: "192.168.20.0/24"
 cms_ha::main_vip: "192.168.20.100"
 cms_ha::monitor_ip: "192.168.10.20"
 cms_ha::storage_ip: "192.168.10.15"
+cms_ha::cms_frontend_ips:
+  - "192.168.20.101"
+  - "192.168.20.102"
 cms_ha::hosts_content: |
   192.168.10.1    ufw-router.internal.local ufw-router
   192.168.10.10   jumpstart.internal.local jumpstart puppet ca.internal.local ca

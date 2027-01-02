@@ -280,15 +280,23 @@ func (p *Phase) installPuppetServer(ctx context.Context, jumpstartIP string) err
 		id -u puppet >/dev/null 2>&1 || adduser --system --group --home /var/lib/puppet --shell /bin/false puppet
 		mkdir -p /usr/share/puppet/modules
 
+		pkg_installed() {
+			[ "$(dpkg-query -W -f='${Status}' "$1" 2>/dev/null || true)" = "install ok installed" ]
+		}
+
 		# Setup official Puppet 8 repository if not present
-		if ! dpkg -s puppet8-release >/dev/null 2>&1; then
-			wget --timeout=30 --tries=5 --waitretry=5 --retry-connrefused -q https://apt.puppet.com/puppet8-release-noble.deb -O /tmp/puppet8-release-noble.deb
-			dpkg -i /tmp/puppet8-release-noble.deb
+		if ! pkg_installed puppet8-release; then
+			tmpdeb=$(mktemp /tmp/puppet8-release-noble.XXXXXX.deb)
+			trap 'rm -f "$tmpdeb"' EXIT
+			wget --timeout=30 --tries=5 --waitretry=5 --retry-connrefused -q https://apt.puppet.com/puppet8-release-noble.deb -O "$tmpdeb"
+			dpkg -i "$tmpdeb"
+			rm -f "$tmpdeb"
+			trap - EXIT
 		fi
 
 		# Always refresh APT indexes when either target package is missing so a
 		# retry after a partial repo install does not skip apt-get update.
-		if ! dpkg -s puppet-agent >/dev/null 2>&1 || ! dpkg -s puppetserver >/dev/null 2>&1; then
+		if ! pkg_installed puppet-agent || ! pkg_installed puppetserver; then
 			apt-get "${APT_OPTS[@]}" update
 			apt-get "${APT_OPTS[@]}" install -y puppet-agent puppetserver
 		fi
@@ -306,13 +314,18 @@ func (p *Phase) installPuppetServer(ctx context.Context, jumpstartIP string) err
 			done
 		fi
 
-		# Ensure compatibility symlinks between Debian and Puppetlabs paths
-		mkdir -p /etc/puppetlabs/code /etc/puppetlabs/puppet /etc/puppetlabs/puppetserver /var/lib/puppet
+		# Ensure compatibility symlinks between Debian and Puppetlabs paths.
+		# Keep config/code parent dirs owned by root:puppet so puppetserver can
+		# read manifests/autosign.conf without being able to overwrite them.
+		mkdir -p /etc/puppet /etc/puppetlabs/code/environments /etc/puppetlabs/puppet /etc/puppetlabs/puppetserver /var/lib/puppet
 		[ -e /etc/puppet/code ] || ln -sfn /etc/puppetlabs/code /etc/puppet/code
 		[ -e /var/lib/puppet/ssl ] || ln -sfn /etc/puppet/ssl /var/lib/puppet/ssl
 		[ -e /etc/puppetlabs/puppet/ssl ] || ln -sfn /etc/puppet/ssl /etc/puppetlabs/puppet/ssl
 		[ -e /etc/puppetlabs/puppetserver/puppetserver ] || ln -sfn /etc/puppet/puppetserver /etc/puppetlabs/puppetserver/puppetserver
-		chown -R puppet:puppet /etc/puppet /etc/puppetlabs /var/lib/puppet 2>/dev/null || true
+		chown root:puppet /etc/puppet /etc/puppetlabs /etc/puppetlabs/code /etc/puppetlabs/code/environments /etc/puppetlabs/puppet 2>/dev/null || true
+		chmod 0755 /etc/puppetlabs /etc/puppetlabs/code /etc/puppetlabs/code/environments /etc/puppetlabs/puppet 2>/dev/null || true
+		chown -R puppet:puppet /var/lib/puppet /etc/puppetlabs/puppetserver 2>/dev/null || true
+		[ -d /etc/puppet/ssl ] && chown -R puppet:puppet /etc/puppet/ssl || true
 
 		# The exact autosign policy is written by the phase once the node
 		# list is known; never seed it with a wildcard.
@@ -345,30 +358,41 @@ func (p *Phase) installPuppetServer(ctx context.Context, jumpstartIP string) err
 }
 
 func (p *Phase) uploadPuppetCode(ctx context.Context, jumpstartIP string) error {
-	localPuppetDir := "puppet"
-	if _, err := os.Stat(localPuppetDir); os.IsNotExist(err) {
-		for _, candidate := range []string{"../puppet", "../../puppet"} {
-			if _, err := os.Stat(candidate); err == nil {
-				localPuppetDir = candidate
-				break
-			}
+	localPuppetDir := ""
+	for _, candidate := range []string{"puppet", "../puppet", "../../puppet"} {
+		if info, err := os.Stat(candidate); err == nil && info.IsDir() {
+			localPuppetDir = candidate
+			break
 		}
 	}
-	remoteCodeDir := "/etc/puppetlabs/code/environments/production"
-
-	if _, stderr, code, err := p.pool.RunCommand(ctx, jumpstartIP, fmt.Sprintf("mkdir -p %s", remoteCodeDir)); err != nil || code != 0 {
-		return fmt.Errorf("create remote code directory (exit %d): %v %s", code, err, strings.TrimSpace(stderr))
+	if localPuppetDir == "" {
+		return fmt.Errorf("local puppet directory not found (searched puppet, ../puppet, ../../puppet)")
 	}
 
-	// Replace the previous environment instead of layering files on top of it.
-	// Stale manifests left behind by a rename or deletion have caused Puppet to
-	// keep applying code that is no longer in the repository.
-	clearCmd := fmt.Sprintf("find %s -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +", remoteCodeDir)
-	if _, stderr, code, err := p.pool.RunCommand(ctx, jumpstartIP, clearCmd); err != nil || code != 0 {
-		return fmt.Errorf("clear remote code directory (exit %d): %v %s", code, err, strings.TrimSpace(stderr))
-	}
+	const (
+		envRoot       = "/etc/puppetlabs/code/environments"
+		remoteCodeDir = "/etc/puppetlabs/code/environments/production"
+		stagingDir    = "/etc/puppetlabs/code/environments/production.staging"
+		prevDir       = "/etc/puppetlabs/code/environments/production.prev"
+	)
 
-	if err := p.pool.CopyDir(ctx, jumpstartIP, localPuppetDir, remoteCodeDir); err != nil {
+	// Ensure envRoot is root-owned before staging so the puppet service user
+	// cannot swap production.staging for a symlink while root stages files.
+	prepareCmd := fmt.Sprintf("install -d -m 0755 -o root -g puppet %s && rm -rf -- %s && install -d -m 0700 -o root -g root -- %s", envRoot, stagingDir, stagingDir)
+	if _, stderr, code, err := p.pool.RunCommand(ctx, jumpstartIP, prepareCmd); err != nil || code != 0 {
+		return fmt.Errorf("prepare remote staging directory (exit %d): %v %s", code, err, strings.TrimSpace(stderr))
+	}
+	swapped := false
+	defer func() {
+		if swapped {
+			return
+		}
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		_, _, _, _ = p.pool.RunCommand(cleanupCtx, jumpstartIP, "rm -rf -- "+stagingDir)
+	}()
+
+	if err := p.pool.CopyDir(ctx, jumpstartIP, localPuppetDir, stagingDir); err != nil {
 		return fmt.Errorf("copy dir failed: %w", err)
 	}
 
@@ -377,14 +401,35 @@ func (p *Phase) uploadPuppetCode(ctx context.Context, jumpstartIP string) error 
 	// the deploy account are configurable. Uploading the static files would
 	// classify renamed nodes as role::base and reset a custom ssh.user to
 	// ubuntu on every catalog.
-	if err := p.writeGeneratedPuppetData(ctx, jumpstartIP, remoteCodeDir); err != nil {
+	if err := p.writeGeneratedPuppetData(ctx, jumpstartIP, stagingDir); err != nil {
 		return err
 	}
 
-	chownCmd := fmt.Sprintf("chown -R puppet:puppet %s && chmod -R u+rwX,go+rX %s && test -f %s/manifests/site.pp && test -f %s/hiera.yaml && test -d %s/modules", remoteCodeDir, remoteCodeDir, remoteCodeDir, remoteCodeDir, remoteCodeDir)
+	// Grant puppetserver read-only access (root:puppet, u=rwX,g=rX,o=).
+	chownCmd := fmt.Sprintf("chown -R root:puppet %s && chmod -R u=rwX,g=rX,o= %s && test -f %s/manifests/site.pp && test -f %s/hiera.yaml && test -d %s/modules", stagingDir, stagingDir, stagingDir, stagingDir, stagingDir)
 	if _, stderr, code, err := p.pool.RunCommand(ctx, jumpstartIP, chownCmd); err != nil || code != 0 {
 		return fmt.Errorf("secure/verify remote code (exit %d): %v %s", code, err, strings.TrimSpace(stderr))
 	}
+
+	// Swap the verified staging tree into production atomically so the live
+	// environment is never left empty or half-populated on upload failure.
+	// Check both -e and -L so a dangling symlink at production is moved aside.
+	swapCmd := fmt.Sprintf(`set -euo pipefail
+rm -rf -- %[3]s
+if [ -e %[1]s ] || [ -L %[1]s ]; then
+    mv -- %[1]s %[3]s
+fi
+if ! mv -- %[2]s %[1]s; then
+    if [ -e %[3]s ] || [ -L %[3]s ]; then
+        mv -- %[3]s %[1]s || true
+    fi
+    exit 1
+fi
+rm -rf -- %[3]s`, remoteCodeDir, stagingDir, prevDir)
+	if _, stderr, code, err := p.pool.RunCommand(ctx, jumpstartIP, swapCmd); err != nil || code != 0 {
+		return fmt.Errorf("activate staged puppet code (exit %d): %v %s", code, err, strings.TrimSpace(stderr))
+	}
+	swapped = true
 
 	return nil
 }
@@ -525,6 +570,9 @@ func (p *Phase) installAgents(ctx context.Context, nodes []config.NodeSpec) erro
 	var wg sync.WaitGroup
 
 	installOne := func(nodeSpec config.NodeSpec) {
+		if ctx.Err() != nil {
+			return
+		}
 		// The generated classifier keys nodes by FQDN and falls back to the
 		// short name. The agent's certname must use the same value or an
 		// FQDN-less node is classified as role::base (or fails to start with
@@ -535,11 +583,18 @@ func (p *Phase) installAgents(ctx context.Context, nodes []config.NodeSpec) erro
 				export DEBIAN_FRONTEND=noninteractive
 				APT_OPTS=(%s)
 				%s
-				if ! dpkg -s puppet8-release >/dev/null 2>&1; then
-					wget --timeout=30 --tries=5 --waitretry=5 --retry-connrefused -q https://apt.puppet.com/puppet8-release-noble.deb -O /tmp/puppet8-release-noble.deb
-					dpkg -i /tmp/puppet8-release-noble.deb
+				pkg_installed() {
+					[ "$(dpkg-query -W -f='${Status}' "$1" 2>/dev/null || true)" = "install ok installed" ]
+				}
+				if ! pkg_installed puppet8-release; then
+					tmpdeb=$(mktemp /tmp/puppet8-release-noble.XXXXXX.deb)
+					trap 'rm -f "$tmpdeb"' EXIT
+					wget --timeout=30 --tries=5 --waitretry=5 --retry-connrefused -q https://apt.puppet.com/puppet8-release-noble.deb -O "$tmpdeb"
+					dpkg -i "$tmpdeb"
+					rm -f "$tmpdeb"
+					trap - EXIT
 				fi
-				if ! dpkg -s puppet-agent >/dev/null 2>&1; then
+				if ! pkg_installed puppet-agent; then
 					apt-get "${APT_OPTS[@]}" update
 					apt-get "${APT_OPTS[@]}" install -o Dpkg::Options::="--force-confold" -o Dpkg::Options::="--force-confdef" -y puppet-agent
 				fi
@@ -576,12 +631,20 @@ EOF_PUPPET
 		go func() {
 			defer wg.Done()
 			for spec := range jobs {
+				if ctx.Err() != nil {
+					continue
+				}
 				installOne(spec)
 			}
 		}()
 	}
+feedLoop:
 	for _, n := range nodes {
-		jobs <- n
+		select {
+		case <-ctx.Done():
+			break feedLoop
+		case jobs <- n:
+		}
 	}
 	close(jobs)
 	wg.Wait()
@@ -589,6 +652,9 @@ EOF_PUPPET
 	if len(errs) > 0 {
 		sort.Strings(errs)
 		return fmt.Errorf("failed to install agents on some nodes:\n%s", strings.Join(errs, "\n"))
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	return nil
 }

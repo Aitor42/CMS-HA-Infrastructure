@@ -4,25 +4,30 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/Aitor42/CMS-HA-Infrastructure/internal/shell"
 	"github.com/Aitor42/CMS-HA-Infrastructure/internal/ssh"
 )
+
+func puppetAgentRawCommand(server string) string {
+	cmd := "/opt/puppetlabs/bin/puppet agent -t"
+	if server != "" {
+		cmd += " --server " + shell.Quote(server)
+	}
+	return cmd
+}
 
 // PuppetAgentCommand builds the canonical one-shot agent command. `agent -t`
 // (test mode + detailed-exitcodes) exits 2 when it applied changes, so the
 // shell guard turns that expected outcome into success.
 func PuppetAgentCommand(server string) string {
-	cmd := "/opt/puppetlabs/bin/puppet agent -t"
-	if server != "" {
-		cmd += " --server " + server
-	}
-	return cmd + " || [ $? -eq 2 ]"
+	return puppetAgentRawCommand(server) + " || [ $? -eq 2 ]"
 }
 
 // PuppetAgentCommandWithService runs the canonical one-shot convergence with
 // the daemon stopped, then restarts and verifies it on both success and
 // failure. A manual `agent -t` while the daemon is enabled can otherwise leave
 // Puppet stopped after a failed catalog, so the node silently stops enforcing
-// its configuration.
+// its configuration. The raw agent exit code (4/6 on failures) is preserved.
 func PuppetAgentCommandWithService(server string) string {
 	return fmt.Sprintf(`set +e
 systemctl stop puppet 2>/dev/null || true
@@ -41,7 +46,7 @@ if [ $code -eq 0 ] || [ $code -eq 2 ]; then
 fi
 systemctl start puppet 2>/dev/null || true
 exit $code
-`, PuppetAgentCommand(server))
+`, puppetAgentRawCommand(server))
 }
 
 // RunPuppetAgentCmd runs a puppet agent convergence on host with a custom

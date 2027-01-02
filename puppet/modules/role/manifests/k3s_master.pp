@@ -72,7 +72,7 @@ class role::k3s_master {
   exec { 'reset-failed-mysqld-exporter':
     command => '/usr/bin/systemctl reset-failed prometheus-mysqld-exporter || true',
     unless  => '/usr/bin/systemctl is-active --quiet prometheus-mysqld-exporter',
-    require => Package['prometheus-mysqld-exporter'],
+    require => [Package['prometheus-mysqld-exporter'], Exec['configure-mysqld-exporter-credentials']],
     before  => Service['prometheus-mysqld-exporter'],
   }
 
@@ -155,7 +155,7 @@ class role::k3s_master {
   # node/admin allowlists require generated role data, not hostname heuristics.
   exec { 'ufw-k3s-api':
     command => "/usr/sbin/ufw allow from ${internal_cidr} to any port 6443 proto tcp comment \"K3s API from Internal subnet\"",
-    unless  => "/usr/sbin/ufw status | /usr/bin/grep -E '^6443/tcp[[:space:]]+ALLOW[[:space:]]' | /usr/bin/grep -Fq ' ${internal_cidr} '",
+    unless  => "/usr/sbin/ufw status | /usr/bin/grep -E '^6443/tcp[[:space:]]+ALLOW[[:space:]]' | /usr/bin/sed 's/$/ /' | /usr/bin/grep -Fq ' ${internal_cidr} '",
     require => Exec['ufw-enable'],
   }
 
@@ -207,7 +207,7 @@ class role::k3s_master {
   $database_sources.each |$zone, $source| {
     exec { "ufw-mariadb-nodeport-${zone}":
       command => "/usr/sbin/ufw allow from ${source} to any port 30306 proto tcp comment \"MariaDB NodePort from ${zone}\"",
-      unless  => "/usr/sbin/ufw status | /usr/bin/grep -E '^30306/tcp[[:space:]]+ALLOW[[:space:]]' | /usr/bin/grep -Fq ' ${source} '",
+      unless  => "/usr/sbin/ufw status | /usr/bin/grep -E '^30306/tcp[[:space:]]+ALLOW[[:space:]]' | /usr/bin/sed 's/$/ /' | /usr/bin/grep -Fq ' ${source} '",
       require => Exec['ufw-enable'],
     }
   }

@@ -28,10 +28,12 @@ class role::jumpstart {
 
   # Older releases opened the provisioning services to any source. Remove
   # those broad rules before adding the scoped ones; otherwise an upgraded
-  # jumpstart would keep the WAN exposure it had before this change.
+  # jumpstart would keep the WAN exposure it had before this change. Anchor at
+  # the start of the line without matching interface-scoped DHCP rules
+  # (`67/udp on <iface> ALLOW Anywhere`).
   exec { 'ufw-remove-public-provisioning-rules':
     command => '/bin/bash -c \'for rule in 8140/tcp 80/tcp 443/tcp 25151/tcp 69/udp 67/udp 53/udp 53/tcp 123/udp 2049 111; do /usr/sbin/ufw delete allow "$rule" >/dev/null 2>&1 || true; done\'',
-    onlyif  => '/usr/sbin/ufw status | /usr/bin/grep -Eq "(8140/tcp|80/tcp|443/tcp|25151/tcp|69/udp|67/udp|53/udp|53/tcp|123/udp|2049|111)[[:space:]].*ALLOW[[:space:]]+Anywhere"',
+    onlyif  => '/usr/sbin/ufw status | /usr/bin/grep -Eq "^((8140|80|443|25151|53)/tcp|(69|67|53|123)/udp|2049|111)( \\(v6\\))?[[:space:]]+ALLOW[[:space:]]+Anywhere"',
     require => Exec['ufw-enable'],
   }
 
@@ -91,7 +93,7 @@ class role::jumpstart {
       $slug = regsubst("${service['port']}-${source}", '[^A-Za-z0-9]', '-', 'G')
       exec { "ufw-allow-${slug}":
         command => "/usr/sbin/ufw allow from ${source} to any port ${service['port']} comment \"${service['comment']} from ${source}\"",
-        unless  => "/usr/sbin/ufw status | /usr/bin/grep -q \"${service['port']}.*${source}\"",
+        unless  => "/usr/sbin/ufw status | /usr/bin/grep -E '^${service['port']}[[:space:]]+ALLOW[[:space:]]' | /usr/bin/sed 's/$/ /' | /usr/bin/grep -Fq ' ${source} '",
         require => [Exec['ufw-enable'], Exec['ufw-remove-public-provisioning-rules']],
       }
     }

@@ -44,8 +44,8 @@ class role::monitor {
   # compiles the config and storage paths into the binary, so an empty ARGS is
   # complete - and Prometheus is restarted to pick it up.
   exec { 'prometheus-enable-remote-write':
-    command => '/bin/sed -i "s|^ARGS=\"|ARGS=\"--web.enable-remote-write-receiver |" /etc/default/prometheus && /usr/bin/systemctl restart prometheus',
-    unless  => '/usr/bin/grep -q -- "--web.enable-remote-write-receiver" /etc/default/prometheus',
+    command => '/bin/bash -c \'set -euo pipefail; if /usr/bin/grep -q "^ARGS=\"" /etc/default/prometheus 2>/dev/null; then /bin/sed -i "s|^ARGS=\"|ARGS=\"--web.enable-remote-write-receiver |" /etc/default/prometheus; else printf "\nARGS=\"--web.enable-remote-write-receiver\"\n" >> /etc/default/prometheus; fi; /usr/bin/grep -Eq "^ARGS=.*--web\.enable-remote-write-receiver" /etc/default/prometheus && /usr/bin/systemctl restart prometheus\'',
+    unless  => '/usr/bin/grep -Eq "^ARGS=.*--web\.enable-remote-write-receiver" /etc/default/prometheus',
     require => Service['prometheus'],
   }
 
@@ -162,7 +162,7 @@ class role::monitor {
   $grafana_version = '13.3.0'
 
   exec { 'grafana-apt-update':
-    command => '/usr/bin/apt-get update',
+    command => '/usr/bin/apt-get -o DPkg::Lock::Timeout=120 update',
     unless  => "/bin/bash -c 'v=\$(/usr/bin/dpkg-query -W grafana 2>/dev/null | /usr/bin/cut -f2); [ \"\$v\" = \"${grafana_version}\" ]'",
     require => File['/etc/apt/sources.list.d/grafana.list'],
   }

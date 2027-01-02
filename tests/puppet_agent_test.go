@@ -20,7 +20,7 @@ func TestPuppetAgentCommand(t *testing.T) {
 	if strings.Count(got, "--server") != 1 {
 		t.Errorf("expected exactly one --server, got %q", got)
 	}
-	if !strings.Contains(got, "--server jumpstart.internal.local") {
-		t.Errorf("expected a single well-formed --server, got %q", got)
+	if !strings.Contains(got, "--server 'jumpstart.internal.local'") {
+		t.Errorf("expected a single quoted --server, got %q", got)
 	}
 }

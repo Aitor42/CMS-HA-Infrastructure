@@ -48,11 +48,15 @@ class role::router {
     # Anchoring on the prefixed form made the exec re-run on every agent run.
     unless  => '/usr/sbin/ufw status verbose | /usr/bin/grep -q "deny (routed)"',
     require => Package['ufw'],
+    before  => Exec['ufw-enable'],
   }
 
   # ---------------------------------------------------------------------------
   # UFW — Inter-zone forwarding rules
   # ---------------------------------------------------------------------------
+  # Load the core routing rules BEFORE `ufw-enable` activates `deny forward` so
+  # enabling the router firewall does not sever parallel package downloads on
+  # other nodes during `04-setup-puppet`.
 
   # Allow Main network → Internet (WAN) — interface-agnostic rule via IP ranges
   exec { 'ufw-route-main-to-wan':
@@ -61,40 +65,46 @@ class role::router {
     # reverse of what a left-to-right regex expects), so anchor on the comment
     # the command itself sets: it is unique per rule and column-order agnostic.
     unless  => '/usr/sbin/ufw status | /usr/bin/grep -q "Main -> Internet"',
-    require => Exec['ufw-enable'],
+    require => Package['ufw'],
+    before  => [Exec['ufw-default-deny-forward'], Exec['ufw-enable']],
   }
 
   # Allow Internal network → Internet (WAN)
   exec { 'ufw-route-internal-to-wan':
     command => "/usr/sbin/ufw route allow from ${internal_cidr} to any comment \"Internal -> Internet\"",
     unless  => '/usr/sbin/ufw status | /usr/bin/grep -q "Internal -> Internet"',
-    require => Exec['ufw-enable'],
+    require => Package['ufw'],
+    before  => [Exec['ufw-default-deny-forward'], Exec['ufw-enable']],
   }
 
   # Allow Internal ↔ Main bidirectional routing
   exec { 'ufw-route-internal-to-main':
     command => "/usr/sbin/ufw route allow from ${internal_cidr} to ${main_cidr} comment \"Internal -> Main\"",
     unless  => '/usr/sbin/ufw status | /usr/bin/grep -q "Internal -> Main"',
-    require => Exec['ufw-enable'],
+    require => Package['ufw'],
+    before  => [Exec['ufw-default-deny-forward'], Exec['ufw-enable']],
   }
 
   exec { 'ufw-route-main-to-internal':
     command => "/usr/sbin/ufw route allow from ${main_cidr} to ${internal_cidr} comment \"Main -> Internal\"",
     unless  => '/usr/sbin/ufw status | /usr/bin/grep -q "Main -> Internal"',
-    require => Exec['ufw-enable'],
+    require => Package['ufw'],
+    before  => [Exec['ufw-default-deny-forward'], Exec['ufw-enable']],
   }
 
   # Allow DNAT forwarding: HTTP/HTTPS from WAN to load balancer
   exec { 'ufw-route-dnat-http':
     command => "/usr/sbin/ufw route allow proto tcp to ${vip} port 80 comment \"DNAT HTTP -> LB\"",
     unless  => '/usr/sbin/ufw status | /usr/bin/grep -q "DNAT HTTP -> LB"',
-    require => Exec['ufw-enable'],
+    require => Package['ufw'],
+    before  => [Exec['ufw-default-deny-forward'], Exec['ufw-enable']],
   }
 
   exec { 'ufw-route-dnat-https':
     command => "/usr/sbin/ufw route allow proto tcp to ${vip} port 443 comment \"DNAT HTTPS -> LB\"",
     unless  => '/usr/sbin/ufw status | /usr/bin/grep -q "DNAT HTTPS -> LB"',
-    require => Exec['ufw-enable'],
+    require => Package['ufw'],
+    before  => [Exec['ufw-default-deny-forward'], Exec['ufw-enable']],
   }
 
   # Allow monitor scrape traffic through the router
