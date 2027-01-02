@@ -1,13 +1,17 @@
 package ssh
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/pem"
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -186,4 +190,244 @@ func newTestHostKey(t *testing.T) ssh.PublicKey {
 		t.Fatalf("wrap key: %v", err)
 	}
 	return sshPub
+}
+
+func newTestSigner(t *testing.T) (ssh.Signer, []byte) {
+	t.Helper()
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate ed25519 key: %v", err)
+	}
+	block, err := ssh.MarshalPrivateKey(priv, "test")
+	if err != nil {
+		t.Fatalf("marshal private key: %v", err)
+	}
+	signer, err := ssh.NewSignerFromKey(priv)
+	if err != nil {
+		t.Fatalf("signer: %v", err)
+	}
+	return signer, pem.EncodeToMemory(block)
+}
+
+func TestTOFUDoesNotPersistKeyWhenAuthFails(t *testing.T) {
+	dir := t.TempDir()
+	_, clientKeyPEM := newTestSigner(t)
+	keyPath := filepath.Join(dir, "id_ed25519")
+	if err := os.WriteFile(keyPath, clientKeyPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	knownHosts := filepath.Join(dir, "known_hosts")
+
+	pool, err := NewPoolWithOptions(keyPath, Options{
+		User:           "ubuntu",
+		KnownHostsFile: knownHosts,
+		ConnectTimeout: 2 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewPoolWithOptions: %v", err)
+	}
+	defer pool.Close()
+
+	// Phase 1: live installer rejects our deploy key with ephemeral host key 1.
+	hostKey1, _ := newTestSigner(t)
+	ln1, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln1.Addr().String()
+	_ = ln1.Close()
+
+	// Serve key1 rejecting auth on a listener, then close and reuse the same
+	// address with key2 accepting auth (simulating PXE reboot to installed OS).
+	serveOnce := func(hostSigner ssh.Signer, accept bool) (stop func()) {
+		srvCfg := &ssh.ServerConfig{
+			PublicKeyCallback: func(ssh.ConnMetadata, ssh.PublicKey) (*ssh.Permissions, error) {
+				if accept {
+					return &ssh.Permissions{}, nil
+				}
+				return nil, errors.New("auth rejected")
+			},
+		}
+		srvCfg.AddHostKey(hostSigner)
+		ln, err := net.Listen("tcp", addr)
+		if err != nil {
+			t.Fatalf("listen %s: %v", addr, err)
+		}
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				go func(nc net.Conn) {
+					defer nc.Close()
+					sc, chans, reqs, err := ssh.NewServerConn(nc, srvCfg)
+					if err != nil {
+						return
+					}
+					defer sc.Close()
+					go ssh.DiscardRequests(reqs)
+					for newCh := range chans {
+						ch, chReqs, err := newCh.Accept()
+						if err != nil {
+							return
+						}
+						go func() {
+							for req := range chReqs {
+								_ = req.Reply(true, nil)
+							}
+						}()
+						_ = ch.Close()
+					}
+				}(c)
+			}
+		}()
+		return func() {
+			_ = ln.Close()
+			wg.Wait()
+		}
+	}
+
+	stop1 := serveOnce(hostKey1, false)
+	if pool.CanLogin(t.Context(), addr) {
+		stop1()
+		t.Fatal("CanLogin succeeded against auth-rejecting installer")
+	}
+	stop1()
+
+	if data, err := os.ReadFile(knownHosts); err == nil && len(bytes.TrimSpace(data)) > 0 {
+		t.Fatalf("failed pre-auth handshake poisoned known_hosts:\n%s", data)
+	}
+
+	// Phase 2: installed OS boots on the same address with a distinct host key.
+	hostKey2, _ := newTestSigner(t)
+	stop2 := serveOnce(hostKey2, true)
+	defer stop2()
+
+	if !pool.CanLogin(t.Context(), addr) {
+		t.Fatal("CanLogin failed against installed OS after live installer rejected auth")
+	}
+	data, err := os.ReadFile(knownHosts)
+	if err != nil || len(bytes.TrimSpace(data)) == 0 {
+		t.Fatalf("successful login did not persist host key: %v", err)
+	}
+	wantKey := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(hostKey2.PublicKey())))
+	if !strings.Contains(string(data), wantKey) {
+		t.Fatalf("known_hosts does not contain installed OS key:\n%s", data)
+	}
+}
+
+func TestGetClientHonorsContextCancellation(t *testing.T) {
+	dir := t.TempDir()
+	_, clientKeyPEM := newTestSigner(t)
+	keyPath := filepath.Join(dir, "id_ed25519")
+	if err := os.WriteFile(keyPath, clientKeyPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pool, err := NewPoolWithOptions(keyPath, Options{
+		User:           "ubuntu",
+		ConnectTimeout: 10 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+
+	// Listener that accepts TCP and never sends an SSH banner (simulates hung handshake).
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(nc net.Conn) {
+				time.Sleep(2 * time.Second)
+				_ = nc.Close()
+			}(c)
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 80*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err = pool.getClient(ctx, ln.Addr().String())
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("expected error when context cancels during SSH handshake")
+	}
+	if elapsed > time.Second {
+		t.Fatalf("getClient ignored context cancellation and blocked for %s", elapsed)
+	}
+}
+
+func TestCappedBufferConcurrentWriteAndString(t *testing.T) {
+	var b cappedBuffer
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for range 500 {
+			_, _ = b.Write([]byte("stderr line\n"))
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range 500 {
+			_ = b.String()
+		}
+	}()
+	wg.Wait()
+}
+
+func TestDeferredTOFURejectsForgetHostBarrierAndRekeyKeyChange(t *testing.T) {
+	dir := t.TempDir()
+	knownHosts := filepath.Join(dir, "known_hosts")
+	p := &Pool{user: "ubuntu", knownHostsPath: knownHosts}
+
+	addr := &net.TCPAddr{IP: net.ParseIP("192.168.10.11"), Port: 22}
+	key1 := newTestHostKey(t)
+	key2 := newTestHostKey(t)
+
+	// Mid-handshake key change before commit must fail closed.
+	state := &pendingHostKey{}
+	cb := p.verifyHostKeyDeferred(state)
+	if err := cb("192.168.10.11:22", addr, key1); err != nil {
+		t.Fatalf("first key: %v", err)
+	}
+	if err := cb("192.168.10.11:22", addr, key2); err == nil {
+		t.Fatal("accepted different host key mid-handshake before commit")
+	}
+
+	// ForgetHost running between verifyHostKeyDeferred and commitPendingHostKey
+	// must prevent resurrecting the stale key.
+	p.ForgetHost("192.168.10.11")
+	if err := p.commitPendingHostKey(state); err == nil {
+		t.Fatal("commitPendingHostKey pinned key across ForgetHost barrier")
+	}
+	if data, err := os.ReadFile(knownHosts); err == nil && len(bytes.TrimSpace(data)) > 0 {
+		t.Fatalf("stale key persisted after ForgetHost: %q", string(data))
+	}
+
+	// Commit key1 cleanly, then ForgetHost, then a rekey on the same connection
+	// must reject an unpinned key rather than silently accepting it.
+	state2 := &pendingHostKey{}
+	cb2 := p.verifyHostKeyDeferred(state2)
+	if err := cb2("192.168.10.11:22", addr, key1); err != nil {
+		t.Fatalf("verify key1: %v", err)
+	}
+	if err := p.commitPendingHostKey(state2); err != nil {
+		t.Fatalf("commit key1: %v", err)
+	}
+	p.ForgetHost("192.168.10.11")
+	if err := cb2("192.168.10.11:22", addr, key2); err == nil {
+		t.Fatal("accepted unpinned key during post-commit rekey after ForgetHost")
+	}
 }

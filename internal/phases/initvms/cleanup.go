@@ -12,6 +12,7 @@ import (
 	"github.com/Aitor42/CMS-HA-Infrastructure/internal/config"
 	"github.com/Aitor42/CMS-HA-Infrastructure/internal/libvirt"
 	"github.com/Aitor42/CMS-HA-Infrastructure/internal/logging"
+	"github.com/Aitor42/CMS-HA-Infrastructure/internal/ssh"
 )
 
 type CleanupOptions struct {
@@ -50,6 +51,7 @@ func (p *Phase) cleanupWithOptions(ctx context.Context, opts CleanupOptions) err
 		if err != nil {
 			errs = append(errs, fmt.Errorf("list domains: %w", err))
 		} else {
+			var destroyedIPs []string
 			for _, node := range allNodes {
 				if node.Name == "" {
 					continue
@@ -57,8 +59,16 @@ func (p *Phase) cleanupWithOptions(ctx context.Context, opts CleanupOptions) err
 				state, exists := states[node.Name]
 				if err := p.destroyVM(ctx, node.Name, state, exists); err != nil {
 					errs = append(errs, fmt.Errorf("remove VM %s: %w", node.Name, err))
+				} else {
+					if node.IP != "" {
+						destroyedIPs = append(destroyedIPs, node.IP)
+					}
+					if node.Name == p.cfg.Nodes.Jumpstart.Name && p.cfg.Nodes.Jumpstart.IPMain != "" {
+						destroyedIPs = append(destroyedIPs, p.cfg.Nodes.Jumpstart.IPMain)
+					}
 				}
 			}
+			p.forgetDestroyedHosts(destroyedIPs)
 		}
 	}
 
@@ -85,6 +95,28 @@ func (p *Phase) cleanupWithOptions(ctx context.Context, opts CleanupOptions) err
 	}
 	logging.Success("Cleanup completed")
 	return nil
+}
+
+// forgetDestroyedHosts drops pinned SSH host keys for destroyed VMs from both
+// the in-memory pool (when present) and the configured known_hosts store so
+// recreated VMs are not rejected as MITM key mismatches.
+func (p *Phase) forgetDestroyedHosts(ips []string) {
+	if len(ips) == 0 {
+		return
+	}
+	if p.pool != nil {
+		for _, ip := range ips {
+			if ip != "" {
+				p.pool.ForgetHost(ip)
+			}
+		}
+		return
+	}
+	if kh := p.cfg.SSHKnownHostsFile(); kh != "" {
+		if err := ssh.RemoveHostsFromKnownHosts(kh, ips); err != nil {
+			logging.Warn("Failed to clean known_hosts %s during cleanup: %v", kh, err)
+		}
+	}
 }
 
 // destroyVM safely destroys and undefines a VM if it exists, and cleans up its

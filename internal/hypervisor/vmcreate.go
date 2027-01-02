@@ -163,6 +163,12 @@ func CreateCloudClientVM(ctx context.Context, cfg *config.Config, lv *libvirt.Cl
 		NoAutoConsole: true,
 		NoWait:        true,
 	}); err != nil {
+		// Remove the freshly created overlay disk only if virt-install failed
+		// before defining the domain, so retries are not blocked without
+		// deleting the disk of an already-defined VM.
+		if exists, derr := lv.DomainExistsChecked(ctx, node.Name); derr == nil && !exists {
+			_ = os.Remove(diskPath)
+		}
 		return err
 	}
 

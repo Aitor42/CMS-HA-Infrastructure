@@ -37,6 +37,9 @@ type Pool struct {
 	knownHostsMu sync.Mutex
 	// knownHostsCallback verifies (and pins on first contact) host keys.
 	knownHostsCallback ssh.HostKeyCallback
+	// knownHostsGen is incremented on ForgetHost under knownHostsMu so an
+	// in-flight deferred TOFU handshake cannot resurrect a forgotten host key.
+	knownHostsGen uint64
 	// evicted holds clients removed from the pool but potentially still in use
 	// by in-flight operations; they are definitively closed in Close(). Closing
 	// here instead would sever sessions of concurrent goroutines.
@@ -97,19 +100,22 @@ const maxCapturedStderr = 64 * 1024
 const maxRemoteFileRead = 32 << 20 // 32 MiB
 
 type cappedBuffer struct {
-	bytes.Buffer
+	mu        sync.Mutex
+	buf       bytes.Buffer
 	truncated bool
 }
 
 func (b *cappedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	originalLength := len(p)
-	remaining := maxCapturedStderr - b.Len()
+	remaining := maxCapturedStderr - b.buf.Len()
 	if remaining > 0 {
 		if len(p) > remaining {
 			p = p[:remaining]
 			b.truncated = true
 		}
-		_, _ = b.Buffer.Write(p)
+		_, _ = b.buf.Write(p)
 	} else if originalLength > 0 {
 		b.truncated = true
 	}
@@ -117,11 +123,30 @@ func (b *cappedBuffer) Write(p []byte) (int, error) {
 }
 
 func (b *cappedBuffer) String() string {
-	result := b.Buffer.String()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	result := b.buf.String()
 	if b.truncated {
 		result += "\n[stderr truncated at 64 KiB]"
 	}
 	return result
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }
 
 // NewPool initializes a pool using the provided private key. It keeps the
@@ -270,9 +295,12 @@ func (p *Pool) trustHostKey(hostname string, remote net.Addr, key ssh.PublicKey)
 		if cerr != nil {
 			return fmt.Errorf("failed to close known_hosts %s: %w", p.knownHostsPath, cerr)
 		}
-		if cb, err := knownhosts.New(p.knownHostsPath); err == nil {
-			p.knownHostsCallback = cb
+		cb, err := knownhosts.New(p.knownHostsPath)
+		if err != nil {
+			p.knownHostsCallback = nil
+			return fmt.Errorf("failed to reload known_hosts %s: %w", p.knownHostsPath, err)
 		}
+		p.knownHostsCallback = cb
 	}
 
 	slog.Warn("trusting SSH host key on first use (TOFU)",
@@ -280,8 +308,109 @@ func (p *Pool) trustHostKey(hostname string, remote net.Addr, key ssh.PublicKey)
 	return nil
 }
 
-// getClient returns a cached connection or establishes a new one.
-func (p *Pool) getClient(host string) (*ssh.Client, error) {
+type pendingHostKey struct {
+	hostname  string
+	remote    net.Addr
+	key       ssh.PublicKey
+	committed bool
+	forgetGen uint64
+}
+
+// verifyHostKeyDeferred checks hostname/key against known_hosts immediately
+// (failing closed on mismatch) but defers TOFU persistence of an unknown key
+// into state so unauthenticated handshakes (e.g., an Ubuntu live installer)
+// never poison known_hosts. All reads and writes to state happen under
+// p.knownHostsMu so rekeys on x/crypto/ssh's background readLoop are race-free.
+func (p *Pool) verifyHostKeyDeferred(state *pendingHostKey) ssh.HostKeyCallback {
+	return func(hostname string, remote net.Addr, key ssh.PublicKey) error {
+		p.knownHostsMu.Lock()
+		defer p.knownHostsMu.Unlock()
+
+		if p.knownHostsCallback == nil {
+			cb, err := p.loadKnownHostsCallback()
+			if err != nil {
+				return err
+			}
+			p.knownHostsCallback = cb
+		}
+
+		err := p.knownHostsCallback(hostname, remote, key)
+		if err == nil {
+			return nil
+		}
+
+		var keyErr *knownhosts.KeyError
+		if errors.As(err, &keyErr) && len(keyErr.Want) == 0 {
+			// After initial commit (e.g. during a later SSH rekey after
+			// ForgetHost), never silently accept an unpinned key.
+			if state.committed {
+				return fmt.Errorf("SSH host key verification failed for %s during rekey: host key is no longer pinned", hostname)
+			}
+			// If the server already presented a different host key during the
+			// same handshake before commit, fail closed.
+			if state.key != nil {
+				if !bytes.Equal(state.key.Marshal(), key.Marshal()) {
+					return fmt.Errorf("SSH host key changed mid-handshake for %s", hostname)
+				}
+				return nil
+			}
+			state.hostname = hostname
+			state.remote = remote
+			state.key = key
+			state.forgetGen = p.knownHostsGen
+			return nil
+		}
+		return fmt.Errorf("SSH host key verification failed for %s: %w", hostname, err)
+	}
+}
+
+// commitPendingHostKey verifies that no ForgetHost barrier or conflicting key
+// occurred while the handshake was in flight and then persists the first-contact
+// key.
+func (p *Pool) commitPendingHostKey(state *pendingHostKey) error {
+	p.knownHostsMu.Lock()
+	defer p.knownHostsMu.Unlock()
+
+	if state.key == nil {
+		state.committed = true
+		return nil
+	}
+	if state.forgetGen != p.knownHostsGen {
+		return fmt.Errorf("SSH host key for %s was invalidated by ForgetHost during handshake", state.hostname)
+	}
+
+	if p.knownHostsCallback == nil {
+		cb, err := p.loadKnownHostsCallback()
+		if err != nil {
+			return err
+		}
+		p.knownHostsCallback = cb
+	}
+
+	err := p.knownHostsCallback(state.hostname, state.remote, state.key)
+	if err == nil {
+		state.committed = true
+		return nil
+	}
+	var keyErr *knownhosts.KeyError
+	if errors.As(err, &keyErr) && len(keyErr.Want) == 0 {
+		if err := p.trustHostKey(state.hostname, state.remote, state.key); err != nil {
+			return err
+		}
+		state.committed = true
+		return nil
+	}
+	return fmt.Errorf("SSH host key verification failed for %s: %w", state.hostname, err)
+}
+
+// getClient returns a cached connection or establishes a new one, honoring ctx
+// during both TCP dial and the SSH handshake, and deferring TOFU key pinning
+// until authentication succeeds.
+func (p *Pool) getClient(ctx context.Context, host string) (*ssh.Client, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	p.mu.Lock()
 	if p.config == nil {
 		if err := p.initKey(); err != nil {
@@ -291,7 +420,8 @@ func (p *Pool) getClient(host string) (*ssh.Client, error) {
 	}
 
 	client, exists := p.clients[host]
-	cfg := p.config
+	baseCfg := p.config
+	timeout := p.connectTimeout
 	p.mu.Unlock()
 
 	if exists {
@@ -301,10 +431,50 @@ func (p *Pool) getClient(host string) (*ssh.Client, error) {
 	slog.Debug("establishing new ssh connection", "host", host)
 	addr := ensurePort(host, "22")
 
-	newClient, err := ssh.Dial("tcp", addr, cfg)
+	pending := &pendingHostKey{}
+	dialCfg := *baseCfg
+	dialCfg.HostKeyCallback = p.verifyHostKeyDeferred(pending)
+
+	dialer := net.Dialer{Timeout: timeout}
+	conn, err := dialer.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return nil, fmt.Errorf("failed to dial %s: %w", host, err)
 	}
+
+	// Bound the SSH handshake to both connectTimeout and ctx cancellation.
+	// context.AfterFunc guarantees that if stop() returns true, conn.Close()
+	// never ran and never will run, so we never cache a closed connection.
+	if timeout > 0 {
+		_ = conn.SetDeadline(time.Now().Add(timeout))
+	}
+	stop := context.AfterFunc(ctx, func() {
+		_ = conn.Close()
+	})
+
+	c, chans, reqs, err := ssh.NewClientConn(conn, addr, &dialCfg)
+	if !stop() {
+		if c != nil {
+			_ = c.Close()
+		} else {
+			_ = conn.Close()
+		}
+		return nil, fmt.Errorf("failed to dial %s: %w", host, ctx.Err())
+	}
+	if err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("failed to dial %s: %w", host, err)
+	}
+	if err := conn.SetDeadline(time.Time{}); err != nil {
+		_ = c.Close()
+		return nil, fmt.Errorf("clear handshake deadline for %s: %w", host, err)
+	}
+
+	if err := p.commitPendingHostKey(pending); err != nil {
+		_ = c.Close()
+		return nil, err
+	}
+
+	newClient := ssh.NewClient(c, chans, reqs)
 
 	p.mu.Lock()
 	if existing, ok := p.clients[host]; ok {
@@ -339,7 +509,7 @@ func (p *Pool) invalidateClient(host string) {
 
 // RunCommand executes a command remotely and captures output.
 func (p *Pool) RunCommand(ctx context.Context, host, cmd string) (string, string, int, error) {
-	var stdout bytes.Buffer
+	var stdout syncBuffer
 	stderr, exitCode, err := p.RunCommandToWriter(ctx, host, cmd, &stdout)
 	return stdout.String(), stderr, exitCode, err
 }
@@ -358,7 +528,7 @@ func (p *Pool) RunCommandStdin(ctx context.Context, host, cmd string, stdin io.R
 		return "", -1, fmt.Errorf("stdout writer cannot be nil")
 	}
 	p.commandCount.Add(1)
-	client, err := p.getClient(host)
+	client, err := p.getClient(ctx, host)
 	if err != nil {
 		return "", -1, err
 	}
@@ -368,7 +538,7 @@ func (p *Pool) RunCommandStdin(ctx context.Context, host, cmd string, stdin io.R
 		// Stale connection retry once
 		p.retryCount.Add(1)
 		p.invalidateClient(host)
-		client, err = p.getClient(host)
+		client, err = p.getClient(ctx, host)
 		if err != nil {
 			return "", -1, err
 		}

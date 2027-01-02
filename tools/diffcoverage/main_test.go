@@ -66,6 +66,31 @@ func TestReadProfileMergesDuplicateSpans(t *testing.T) {
 	}
 }
 
+func TestReadProfilePreservesDistinctBlocksOnSameLine(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "coverage.out")
+	content := "mode: set\n" +
+		"github.com/Aitor42/CMS-HA-Infrastructure/internal/config/a.go:10.5,10.20 1 1\n" +
+		"github.com/Aitor42/CMS-HA-Infrastructure/internal/config/a.go:10.21,10.40 1 0\n"
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := readProfile(path, "github.com/Aitor42/CMS-HA-Infrastructure")
+	if err != nil {
+		t.Fatalf("readProfile: %v", err)
+	}
+	blocks := got["internal/config/a.go"]
+	if len(blocks) != 2 {
+		t.Fatalf("got %d blocks, want 2 distinct column spans on line 10: %+v", len(blocks), blocks)
+	}
+	total, covered, err := changedCoverage(got, map[string]map[int]bool{"internal/config/a.go": {10: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if total != 1 || covered != 0 {
+		t.Fatalf("coverage = %d/%d, want 0/1 because second branch on line 10 is uncovered", covered, total)
+	}
+}
+
 func TestChangedCoverageMissingProfile(t *testing.T) {
 	tests := []struct {
 		name, path, source string

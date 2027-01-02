@@ -156,7 +156,7 @@ func readProfile(path, module string) (map[string][]block, error) {
 	// a line can appear several times with different counts. Keep the highest
 	// count per span; otherwise a package that merely imports the file but
 	// never executes that line would mask the test binary that did.
-	index := make(map[string]map[[2]int]int)
+	index := make(map[string]map[string]int)
 	scanner := bufio.NewScanner(f)
 	for scanner.Scan() {
 		line := scanner.Text()
@@ -192,7 +192,9 @@ func readProfile(path, module string) (map[string][]block, error) {
 				file = rel
 			}
 		}
-		key := [2]int{start, end}
+		// Key by the full span (including column offsets) so two distinct
+		// branches on the same line never collapse into one block.
+		key := fields[0]
 		if indexes := index[file]; indexes != nil {
 			if i, ok := indexes[key]; ok {
 				if count > out[file][i].count {
@@ -201,7 +203,7 @@ func readProfile(path, module string) (map[string][]block, error) {
 				continue
 			}
 		} else {
-			index[file] = make(map[[2]int]int)
+			index[file] = make(map[string]int)
 		}
 		index[file][key] = len(out[file])
 		out[file] = append(out[file], block{start: start, end: end, count: count})

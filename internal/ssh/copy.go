@@ -61,7 +61,7 @@ func (p *Pool) newSFTPClient(ctx context.Context, host string) (*sftp.Client, er
 		return nil, err
 	}
 
-	client, err := p.getClient(host)
+	client, err := p.getClient(ctx, host)
 	if err != nil {
 		return nil, err
 	}
@@ -70,7 +70,7 @@ func (p *Pool) newSFTPClient(ctx context.Context, host string) (*sftp.Client, er
 	if err != nil {
 		p.retryCount.Add(1)
 		p.invalidateClient(host)
-		client, err = p.getClient(host)
+		client, err = p.getClient(ctx, host)
 		if err != nil {
 			return nil, err
 		}
@@ -160,13 +160,12 @@ func (p *Pool) writeRemoteFile(ctx context.Context, host string, src io.Reader, 
 		})
 	}
 
-	tmpPath := remotePath + ".cms-tmp"
-	script := fmt.Sprintf("set -e; mkdir -p %s; cat > %s; chmod %o %s; mv -f %s %s",
-		shell.Quote(path.Dir(remotePath)),
-		shell.Quote(tmpPath),
+	dir := path.Dir(remotePath)
+	base := path.Base(remotePath)
+	script := fmt.Sprintf("set -e; mkdir -p -- %s; umask 077; tmp=$(mktemp -- %s); trap '[ -n \"$tmp\" ] && rm -f -- \"$tmp\"' EXIT; cat > \"$tmp\"; chmod %04o -- \"$tmp\"; mv -f -T -- \"$tmp\" %s; tmp=''",
+		shell.Quote(dir),
+		shell.Quote(path.Join(dir, "."+base+".cms-tmp.XXXXXX")),
 		mode.Perm(),
-		shell.Quote(tmpPath),
-		shell.Quote(tmpPath),
 		shell.Quote(remotePath),
 	)
 	stderr, code, err := p.RunCommandStdin(ctx, host, script, src, io.Discard)

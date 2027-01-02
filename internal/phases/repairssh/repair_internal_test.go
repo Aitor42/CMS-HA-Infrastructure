@@ -3,6 +3,7 @@ package repairssh
 import (
 	"context"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -77,5 +78,30 @@ func TestAuthorizedKeyScriptUsesTheAccountsPrimaryGroup(t *testing.T) {
 		if strings.Contains(script, bad) {
 			t.Errorf("script still assumes a same-named group %q:\n%s", bad, script)
 		}
+	}
+}
+
+type trackingForgetExecutor struct {
+	testutil.FakeExecutor
+	forgotten []string
+}
+
+func (e *trackingForgetExecutor) ForgetHost(host string) {
+	e.forgotten = append(e.forgotten, host)
+}
+
+func TestCleanKnownHostsCallsPoolForgetHost(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	pool := &trackingForgetExecutor{}
+	cfg := &config.Config{
+		SSH: config.SSHConfig{KnownHostsFile: filepath.Join(t.TempDir(), "cms_known_hosts")},
+	}
+	p := &Phase{cfg: cfg, pool: pool}
+	ips := []string{"192.168.10.11", "192.168.10.12"}
+	if err := p.cleanKnownHosts(ips); err != nil {
+		t.Fatalf("cleanKnownHosts: %v", err)
+	}
+	if len(pool.forgotten) != len(ips) || pool.forgotten[0] != ips[0] || pool.forgotten[1] != ips[1] {
+		t.Fatalf("ForgetHost called with %v, want %v", pool.forgotten, ips)
 	}
 }

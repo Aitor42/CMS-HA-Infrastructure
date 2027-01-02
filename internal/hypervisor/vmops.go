@@ -180,12 +180,21 @@ func StopAllVMs(ctx context.Context, cfg *config.Config, l *libvirt.Client, opts
 	if len(remaining) > 0 {
 		if opts.Force {
 			logging.Warn("VMs did not shut down within timeout; forcing power-off (--force): %s", strings.Join(remaining, ", "))
+			var destroyErrs []error
 			for _, vmName := range remaining {
 				if err := l.Destroy(ctx, vmName); err != nil {
+					if state, serr := l.DomainState(ctx, vmName); serr == nil && (state == "shut off" || state == "crashed") {
+						logging.Success("Stopped cleanly: %s", vmName)
+						continue
+					}
 					logging.Warn("Could not force destroy %s: %v", vmName, err)
+					destroyErrs = append(destroyErrs, fmt.Errorf("force destroy %s: %w", vmName, err))
 				} else {
 					logging.Success("Force stopped: %s", vmName)
 				}
+			}
+			if len(destroyErrs) > 0 {
+				return fmt.Errorf("failed to force stop VMs: %w", errors.Join(destroyErrs...))
 			}
 		} else {
 			return fmt.Errorf("some VMs did not shut down gracefully within %v (use --force to kill): %s", opts.Timeout, strings.Join(remaining, ", "))
@@ -202,25 +211,29 @@ func ShrinkVMRAM(ctx context.Context, cfg *config.Config, l *libvirt.Client) err
 	defer timer.End()
 
 	vms := make(map[string]int)
-	vms[cfg.Nodes.Router.Name] = cfg.Nodes.Router.RAMFinalMB
-	vms[cfg.Nodes.Jumpstart.Name] = cfg.Nodes.Jumpstart.RAMFinalMB
-	vms[cfg.Nodes.Monitor.Name] = cfg.Nodes.Monitor.RAMFinalMB
+	vms[cfg.Nodes.Router.Name] = cfg.Nodes.Router.RuntimeRAMMB()
+	vms[cfg.Nodes.Jumpstart.Name] = cfg.Nodes.Jumpstart.RuntimeRAMMB()
+	vms[cfg.Nodes.Monitor.Name] = cfg.Nodes.Monitor.RuntimeRAMMB()
 
 	for _, n := range cfg.Nodes.Masters {
-		vms[n.Name] = n.RAMFinalMB
+		vms[n.Name] = n.RuntimeRAMMB()
 	}
 	for _, n := range cfg.Nodes.Workers {
-		vms[n.Name] = n.RAMFinalMB
+		vms[n.Name] = n.RuntimeRAMMB()
 	}
-	vms[cfg.Nodes.Storage.Name] = cfg.Nodes.Storage.RAMFinalMB
+	vms[cfg.Nodes.Storage.Name] = cfg.Nodes.Storage.RuntimeRAMMB()
 	for _, lb := range cfg.Nodes.LBs {
-		vms[lb.Name] = lb.RAMFinalMB
+		vms[lb.Name] = lb.RuntimeRAMMB()
 	}
 	for _, n := range cfg.Nodes.CMSFrontends {
-		vms[n.Name] = n.RAMFinalMB
+		vms[n.Name] = n.RuntimeRAMMB()
 	}
 	for _, hd := range cfg.HotdeskSpecs() {
-		vms[hd.Name] = hd.RAMFinalMB
+		ram := hd.RAMFinalMB
+		if ram <= 0 {
+			ram = hd.RAMInstallMB
+		}
+		vms[hd.Name] = ram
 	}
 
 	states, err := l.DomainStates(ctx)
@@ -229,15 +242,15 @@ func ShrinkVMRAM(ctx context.Context, cfg *config.Config, l *libvirt.Client) err
 	}
 
 	// Sort the target names so the operation is deterministic, and refuse to
-	// start if any VM is running: checking every VM first avoids shrinking only
-	// some of them before aborting (map iteration order made that random).
+	// start if any VM is running or paused: checking every VM first avoids
+	// shrinking only some of them before aborting.
 	names := make([]string, 0, len(vms))
-	for name := range vms {
-		if name == "" {
+	for name, ram := range vms {
+		if name == "" || ram <= 0 {
 			continue
 		}
-		if state, ok := states[name]; ok && state == "running" {
-			return fmt.Errorf("VM %s is running; shut it down before shrinking RAM", name)
+		if state, ok := states[name]; ok && state != "shut off" && state != "crashed" {
+			return fmt.Errorf("VM %s is %s; shut it down before shrinking RAM", name, state)
 		}
 		names = append(names, name)
 	}
@@ -312,7 +325,7 @@ func FixBootOrder(ctx context.Context, l *libvirt.Client, vmNames []string) erro
 // started with, which is why newly created guests are restarted right away
 // (see CreateClientVM).
 func normalizeBootOrder(ctx context.Context, l *libvirt.Client, vmName string) (bool, error) {
-	xml, err := l.DumpXML(ctx, vmName)
+	xml, err := l.DumpInactiveXML(ctx, vmName)
 	if err != nil {
 		return false, fmt.Errorf("dump XML for %s: %w", vmName, err)
 	}
@@ -387,9 +400,11 @@ func RecreateFailedVMs(ctx context.Context, cfg *config.Config, l *libvirt.Clien
 		}
 
 		logging.Info("Cleaning failed VM: %s (state: %s)", node.Name, state)
-		if err := l.Destroy(ctx, node.Name); err != nil {
-			errs = append(errs, fmt.Errorf("destroy %s: %w", node.Name, err))
-			continue
+		if state != "shut off" {
+			if err := l.Destroy(ctx, node.Name); err != nil {
+				errs = append(errs, fmt.Errorf("destroy %s: %w", node.Name, err))
+				continue
+			}
 		}
 		if err := l.Undefine(ctx, node.Name); err != nil {
 			errs = append(errs, fmt.Errorf("undefine %s: %w", node.Name, err))

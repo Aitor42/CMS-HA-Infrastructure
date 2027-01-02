@@ -103,7 +103,7 @@ func (c *Client) virsh(ctx context.Context, args ...string) ([]byte, error) {
 		cmd = exec.CommandContext(ctx, "virsh", cmdArgs...) // #nosec G204 -- virsh command with validated arguments
 	}
 
-	cmd.Env = append(cmd.Environ(), "LIBVIRT_DEFAULT_URI="+c.URI)
+	cmd.Env = append(cmd.Environ(), "LIBVIRT_DEFAULT_URI="+c.URI, "LC_ALL=C", "LANG=C", "LANGUAGE=C")
 
 	slog.Debug("executing virsh command", "args", cmdArgs)
 
@@ -212,6 +212,13 @@ func (c *Client) DumpXML(ctx context.Context, name string) (string, error) {
 	return string(out), err
 }
 
+// DumpInactiveXML dumps the persistent (inactive) XML configuration of a domain
+// so edits fed back into Define do not carry transient live-domain state.
+func (c *Client) DumpInactiveXML(ctx context.Context, name string) (string, error) {
+	out, err := c.virsh(ctx, "dumpxml", "--inactive", name)
+	return string(out), err
+}
+
 // Define defines a domain from an XML configuration.
 func (c *Client) Define(ctx context.Context, xmlPath string) error {
 	_, err := c.virsh(ctx, "define", xmlPath)
@@ -301,7 +308,11 @@ func (c *Client) NetExistsChecked(ctx context.Context, name string) (bool, error
 		return false, err
 	}
 	for _, network := range strings.Split(string(out), "\n") {
-		if strings.TrimSpace(network) == name {
+		network = strings.TrimSpace(network)
+		if network == "" {
+			continue
+		}
+		if network == name {
 			return true, nil
 		}
 	}

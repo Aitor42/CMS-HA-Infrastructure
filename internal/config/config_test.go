@@ -583,3 +583,109 @@ func TestRekeyConfig(t *testing.T) {
 		t.Fatal("failed rekey modified the config file")
 	}
 }
+
+func TestLoadWithKeyDecryptsAllSecretFieldsIncludingGrafana(t *testing.T) {
+	pub, priv, err := GenerateKey()
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	dir := t.TempDir()
+	keyPath := filepath.Join(dir, "age.key")
+	if err := os.WriteFile(keyPath, []byte(priv), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfgBytes, err := os.ReadFile("../../config.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(cfgPath, cfgBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Set plaintext values for every field recognized by isSecretField.
+	raw, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	content := strings.NewReplacer(
+		`password: ""`, `password: "db-pass-1"`,
+		`root_password: ""`, `root_password: "root-pass-1"`,
+		`exporter_password: ""`, `exporter_password: "exp-pass-1"`,
+		`admin_password: ""`, `admin_password: "wp-admin-1"`,
+		`grafana_admin_password: ""`, `grafana_admin_password: "Grafana_Pass-1"`,
+		`provisioner_password: ""`, `provisioner_password: "pki-pass-1"`,
+		`secret_key: ""`, `secret_key: "0123456789abcdef0123456789abcdef"`,
+	).Replace(string(raw))
+	if err := os.WriteFile(cfgPath, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := EncryptConfig(cfgPath, pub); err != nil {
+		t.Fatalf("EncryptConfig: %v", err)
+	}
+	encrypted, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(encrypted), "Grafana_Pass-1") {
+		t.Fatal("grafana_admin_password was not encrypted")
+	}
+	loaded, err := LoadWithKey(cfgPath, keyPath)
+	if err != nil {
+		t.Fatalf("LoadWithKey: %v", err)
+	}
+	if loaded.Monitoring.GrafanaAdminPassword != "Grafana_Pass-1" {
+		t.Fatalf("GrafanaAdminPassword = %q, want %q", loaded.Monitoring.GrafanaAdminPassword, "Grafana_Pass-1")
+	}
+	if err := loaded.Validate(); err != nil {
+		t.Fatalf("Validate() after LoadWithKey failed: %v", err)
+	}
+}
+
+func TestMainNodesUsesJumpstartIPMainAndValidateChecksIt(t *testing.T) {
+	cfg, err := Load("../../config.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mainNodes := cfg.MainNodes()
+	if len(mainNodes) == 0 || mainNodes[0].IP != cfg.Nodes.Jumpstart.IPMain {
+		t.Fatalf("MainNodes()[0].IP = %q, want Jumpstart.IPMain %q", mainNodes[0].IP, cfg.Nodes.Jumpstart.IPMain)
+	}
+
+	cfg.Nodes.Jumpstart.IPMain = "not-an-ip"
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("Validate() accepted invalid jumpstart.ip_main")
+	}
+
+	cfg.Nodes.Jumpstart.IPMain = cfg.Network.Main.VIP
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("Validate() accepted jumpstart.ip_main colliding with network.main.vip")
+	}
+}
+
+func TestValidatePKIDefaultsAndNegativeMinValidDays(t *testing.T) {
+	cfg, err := Load("../../config.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.PKI.CertMinValidDays = -1
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("Validate() accepted negative pki.cert_min_valid_days")
+	}
+
+	cfg.PKI.CertMinValidDays = 0 // defaults to 30 days (720h)
+	cfg.PKI.CertLifetimeHours = 48
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("Validate() accepted cert_lifetime_hours=48 with default cert_min_valid_days=30d")
+	}
+}
+
+func TestNumHotdesksZeroAllowed(t *testing.T) {
+	t.Setenv("NUM_HOTDESKS", "0")
+	cfg, err := Load("../../config.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Nodes.Hotdesks.Count != 0 {
+		t.Fatalf("Hotdesks.Count = %d, want 0 when NUM_HOTDESKS=0", cfg.Nodes.Hotdesks.Count)
+	}
+}

@@ -33,7 +33,7 @@ func LoadWithKey(path string, keyPath string) (*Config, error) {
 
 	// NUM_HOTDESKS overrides the configured hotdesk count at runtime.
 	if envHotdesks := os.Getenv("NUM_HOTDESKS"); envHotdesks != "" {
-		if val, err := strconv.Atoi(envHotdesks); err == nil && val > 0 {
+		if val, err := strconv.Atoi(envHotdesks); err == nil && val >= 0 {
 			c.Nodes.Hotdesks.Count = val
 		} else {
 			slog.Warn("ignoring invalid NUM_HOTDESKS value", "value", envHotdesks)
@@ -58,6 +58,7 @@ func LoadWithKey(path string, keyPath string) (*Config, error) {
 		IsEncrypted(c.Database.RootPassword) ||
 		IsEncrypted(c.Database.ExporterPassword) ||
 		IsEncrypted(c.WordPress.AdminPassword) ||
+		IsEncrypted(c.Monitoring.GrafanaAdminPassword) ||
 		IsEncrypted(c.PKI.ProvisionerPassword) ||
 		IsEncrypted(c.Backup.SecretKey)
 
@@ -78,6 +79,7 @@ func LoadWithKey(path string, keyPath string) (*Config, error) {
 			{&c.Database.RootPassword, "db root password"},
 			{&c.Database.ExporterPassword, "db exporter password"},
 			{&c.WordPress.AdminPassword, "WordPress admin password"},
+			{&c.Monitoring.GrafanaAdminPassword, "grafana admin password"},
 			{&c.PKI.ProvisionerPassword, "pki provisioner password"},
 			{&c.Backup.SecretKey, "backup secret key"},
 		}
