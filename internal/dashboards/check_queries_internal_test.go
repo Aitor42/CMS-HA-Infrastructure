@@ -88,3 +88,21 @@ func TestCheckQueriesSurfacesPrometheusErrors(t *testing.T) {
 		t.Errorf("Errors = %v, want the HTTP status", report.Errors)
 	}
 }
+
+func TestPrometheusBaseURLPreservesPathPrefix(t *testing.T) {
+	tests := []struct {
+		in   string
+		want string
+	}{
+		{"http://192.168.10.20:9090/api/v1/write", "http://192.168.10.20:9090"},
+		{"http://192.168.10.20:9090/api/v1/write/", "http://192.168.10.20:9090"},
+		{"https://prom.example/prometheus/api/v1/write", "https://prom.example/prometheus"},
+		{"https://prom.example/prometheus/api/v1/write/", "https://prom.example/prometheus"},
+		{"https://prom.example/sub/path/", "https://prom.example/sub/path"},
+	}
+	for _, tc := range tests {
+		if got := PrometheusBaseURL(tc.in); got != tc.want {
+			t.Errorf("PrometheusBaseURL(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}

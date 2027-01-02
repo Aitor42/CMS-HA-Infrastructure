@@ -84,7 +84,7 @@ export default function () {
         headers: { Host: VHOST },
         tags: { kind: 'browse' },
       });
-      const ok = check(res, { 'browse status < 400': (r) => r.status < 400 });
+      const ok = check(res, { 'browse status 2xx/3xx': (r) => r.status >= 200 && r.status < 400 });
       if (!ok) {
         logFailure('browse', path, res);
       }
@@ -103,7 +103,7 @@ export default function () {
     );
     // A wrong password still yields a well-formed 200 page; only transport or
     // server errors count as failures.
-    const ok = check(res, { 'login status < 400': (r) => r.status < 400 });
+    const ok = check(res, { 'login status 2xx/3xx': (r) => r.status >= 200 && r.status < 400 });
     if (!ok) {
       logFailure('login', path, res);
     }

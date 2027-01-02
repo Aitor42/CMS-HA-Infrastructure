@@ -1,6 +1,7 @@
 package verify
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"net"
@@ -86,11 +87,18 @@ func (v *Verifier) checkMariaDB(ctx context.Context) e2eOutcome {
 		o.detail = "database.password is required for the functional database check"
 		return o
 	}
+	if strings.ContainsAny(v.cfg.Database.Password, "\r\n\x00") {
+		o.detail = "database.password cannot contain line breaks or NUL bytes"
+		return o
+	}
 
 	script := fmt.Sprintf(
 		"POD=$(kubectl get pod -n cms -l app=mariadb,role=database -o jsonpath='{.items[0].metadata.name}') && "+
-			"kubectl exec -n cms \"$POD\" -- env MYSQL_PWD=%s mysql -h 127.0.0.1 -P 3306 -u %s %s -N -B -e %s",
-		shell.Quote(v.cfg.Database.Password), shell.Quote(user), shell.Quote(dbName), shell.Quote(mariadbRoundTripSQL))
+			"{ [ -n \"$POD\" ] || { echo 'no MariaDB pod found' >&2; exit 1; }; } && "+
+			"kubectl exec -i -n cms \"$POD\" -- mysql --defaults-extra-file=/dev/stdin -h 127.0.0.1 -P 3306 -u %s %s -N -B -e %s",
+		shell.Quote(user), shell.Quote(dbName), shell.Quote(mariadbRoundTripSQL))
+	escapedPass := strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(v.cfg.Database.Password)
+	defaultsFile := fmt.Sprintf("[client]\npassword=\"%s\"\n", escapedPass)
 
 	// The API server is unreachable for a few seconds after a k3s restart, and
 	// on the small CI guests k3s is the first process to go when the runner is
@@ -122,7 +130,9 @@ func (v *Verifier) checkMariaDB(ctx context.Context) e2eOutcome {
 		attemptCtx, attemptCancel := context.WithTimeout(attemptCtx, functionalDBTimeout)
 		defer attemptCancel()
 		var runErr error
-		out, errOut, exitCode, runErr = v.ssh.RunCommand(attemptCtx, master, script)
+		var stdoutBuf bytes.Buffer
+		errOut, exitCode, runErr = v.ssh.RunCommandStdin(attemptCtx, master, script, strings.NewReader(defaultsFile), &stdoutBuf)
+		out = stdoutBuf.String()
 		if runErr == nil && exitCode == 0 {
 			return nil
 		}
@@ -130,6 +140,9 @@ func (v *Verifier) checkMariaDB(ctx context.Context) e2eOutcome {
 		return fmt.Errorf("%s", lastErr)
 	})
 	if retryErr != nil {
+		if lastErr == "" {
+			lastErr = retryErr.Error()
+		}
 		o.detail = lastErr
 		return o
 	}
@@ -176,7 +189,7 @@ func (v *Verifier) checkBackupStore(ctx context.Context) e2eOutcome {
 	endpoint := v.cfg.BackupS3Endpoint()
 	// Garage answers an anonymous request with 403 Forbidden: reaching the S3
 	// API (and getting an answer from it) is the proof we want.
-	cmd := fmt.Sprintf("curl -s -o /dev/null -w '%%{http_code}' -m 5 %s/", endpoint)
+	cmd := fmt.Sprintf("curl -s -o /dev/null -w '%%{http_code}' -m 5 %s", shell.Quote(endpoint+"/"))
 	out, errOut, code, err := v.ssh.RunCommand(ctx, master.IP, cmd)
 	if err != nil || code != 0 {
 		o.detail = fmt.Sprintf("%s cannot reach %s (exit %d): %v %s", master.Name, endpoint, code, err, strings.TrimSpace(errOut))

@@ -104,18 +104,21 @@ groups:
     rules:
 
       # MariaDB is the single backend database; losing it is an immediate
-      # data-path failure, so we alert after just 1 minute.
+      # data-path failure, so we alert after just 1 minute. Since mysqld_exporter
+      # runs on every master, alert only when no reachable exporter reports
+      # MariaDB up (so losing a single master during a clean failover does not
+      # fire a false MariaDBDown alert).
       - alert: MariaDBDown
-        expr: mysql_up == 0 or up{job="mysql"} == 0
+        expr: max(mysql_up) == 0 or absent(mysql_up)
         for: 1m
         labels:
           severity: critical
         annotations:
-          summary: "MariaDB is down on {{ $labels.instance }}"
+          summary: "MariaDB is down cluster-wide"
           description: >-
-            MariaDB is not answering on {{ $labels.instance }} (mysql_up is 0)
-            or the mysqld_exporter target is unreachable, for more than
-            1 minute. Check the MariaDB service and the exporter process.
+            No mysqld_exporter target can reach MariaDB (max(mysql_up) is 0 or
+            no exporter is reporting) for more than 1 minute. Check the MariaDB
+            service and the exporter processes on the control-plane masters.
 
       # Nginx is the single entry point for all external traffic; if it
       # goes down the site is fully unavailable.

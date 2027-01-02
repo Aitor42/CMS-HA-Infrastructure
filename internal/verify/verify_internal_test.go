@@ -3,8 +3,11 @@ package verify
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Aitor42/CMS-HA-Infrastructure/internal/config"
 	"github.com/Aitor42/CMS-HA-Infrastructure/internal/testutil"
@@ -23,7 +26,7 @@ func TestPhase04AcceptsConfiguredNodesAndTheMariaDBPod(t *testing.T) {
 			if strings.Contains(cmd, "---CMS_DELIM---") {
 				gotCmd = cmd
 				return "m1 Ready control-plane,etcd\nw1 Ready worker\nstale Ready worker\n" +
-					"---CMS_DELIM---\nRunning\n", "", 0, nil
+					"---CMS_DELIM---\nRunning True\n", "", 0, nil
 			}
 			return "", "", 0, nil
 		},
@@ -60,7 +63,7 @@ func TestPhase04RetriesATransientSSHFailure(t *testing.T) {
 				return "", "", 0, errors.New("ssh: context deadline exceeded")
 			}
 			if strings.Contains(cmd, "---CMS_DELIM---") {
-				return "m1 Ready control-plane,etcd\nw1 Ready worker\n---CMS_DELIM---\nRunning\n", "", 0, nil
+				return "m1 Ready control-plane,etcd\nw1 Ready worker\n---CMS_DELIM---\nRunning True\n", "", 0, nil
 			}
 			return "", "", 0, nil
 		},
@@ -302,5 +305,108 @@ func TestPhase05FailsWhenAUnitIsInactive(t *testing.T) {
 
 	if res := v.phase05(t.Context()); res.Pass {
 		t.Fatalf("phase05() = %+v, want a failure when a unit is inactive", res)
+	}
+}
+
+func TestPhase04RejectsRunningButNotReadyMariaDB(t *testing.T) {
+	cfg := &config.Config{
+		Nodes: config.NodesConfig{
+			Masters: []config.NodeDetail{{Name: "m1", IP: "192.168.10.11"}},
+			Workers: []config.NodeDetail{{Name: "w1", IP: "192.168.10.13"}},
+		},
+	}
+	fake := &testutil.FakeExecutor{
+		RunFunc: func(_ context.Context, _ string, _ string) (string, string, int, error) {
+			return "m1 Ready control-plane,etcd\nw1 Ready worker\n---CMS_DELIM---\nRunning False\n", "", 0, nil
+		},
+	}
+	v := &Verifier{cfg: cfg, ssh: fake}
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	if res := v.phase04(ctx); res.Pass {
+		t.Fatalf("phase04() = %+v, want failure when mariadb-0 is Running but Ready=False", res)
+	}
+}
+
+func TestPhase07RequiresHealthyPrimarySecondarySyncedPair(t *testing.T) {
+	cfg := &config.Config{
+		Nodes: config.NodesConfig{
+			Masters: []config.NodeDetail{
+				{Name: "m1", IP: "192.168.10.11"},
+				{Name: "m2", IP: "192.168.10.12"},
+				{Name: "m3", IP: "192.168.10.13"},
+			},
+		},
+	}
+
+	t.Run("rejects split-brain two primaries", func(t *testing.T) {
+		fake := &testutil.FakeExecutor{
+			RunFunc: func(_ context.Context, _ string, _ string) (string, string, int, error) {
+				return "Primary/Unknown\nUpToDate/DUnknown\nStandAlone\n", "", 0, nil
+			},
+		}
+		v := &Verifier{cfg: cfg, ssh: fake}
+		if res := v.phase07(t.Context()); res.Pass {
+			t.Fatalf("phase07 passed on split-brain: %+v", res)
+		}
+	})
+
+	t.Run("rejects disconnected or diskless secondary", func(t *testing.T) {
+		fake := &testutil.FakeExecutor{
+			RunFunc: func(_ context.Context, host, _ string) (string, string, int, error) {
+				if host == "192.168.10.11" {
+					return "Primary/Secondary\nUpToDate/Diskless\nConnected\n", "", 0, nil
+				}
+				return "Secondary/Primary\nDiskless/UpToDate\nConnected\n", "", 0, nil
+			},
+		}
+		v := &Verifier{cfg: cfg, ssh: fake}
+		if res := v.phase07(t.Context()); res.Pass {
+			t.Fatalf("phase07 passed with Diskless peer: %+v", res)
+		}
+	})
+
+	t.Run("passes healthy Primary/Secondary UpToDate/UpToDate Connected", func(t *testing.T) {
+		fake := &testutil.FakeExecutor{
+			RunFunc: func(_ context.Context, host, _ string) (string, string, int, error) {
+				if host == "192.168.10.11" {
+					return "Primary/Secondary\nUpToDate/UpToDate\nConnected\n", "", 0, nil
+				}
+				return "Secondary/Primary\nUpToDate/UpToDate\nConnected\n", "", 0, nil
+			},
+		}
+		v := &Verifier{cfg: cfg, ssh: fake}
+		if res := v.phase07(t.Context()); !res.Pass {
+			t.Fatalf("phase07 failed on healthy pair: %+v", res)
+		}
+	})
+}
+
+func TestCheckCMSBurstEarlyAbortFailsAfter57Successes(t *testing.T) {
+	reqs := 0
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		reqs++
+		// Request 1 is initial probe; next 57 are burst successes; then total outage (502).
+		if reqs <= 58 {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("<html><link href='/wp-content/theme.css'></html>"))
+			return
+		}
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer srv.Close()
+
+	oldClient := cmsHTTPClient
+	cmsHTTPClient = srv.Client()
+	t.Cleanup(func() { cmsHTTPClient = oldClient })
+
+	host := strings.TrimPrefix(srv.URL, "https://")
+	cfg := &config.Config{
+		Network: config.NetworkConfig{Main: config.NetworkDetail{VIP: host}},
+	}
+	v := &Verifier{cfg: cfg}
+	out := v.checkCMS(t.Context(), host)
+	if out.pass {
+		t.Fatalf("checkCMS passed despite 3 consecutive hard failures after 57 successes: %+v", out)
 	}
 }

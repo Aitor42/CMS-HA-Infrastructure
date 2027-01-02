@@ -273,15 +273,17 @@ func (t *Traffic) runK6(ctx context.Context, baseURL string, script []byte) erro
 // driver is embedded in the binary.
 func (t *Traffic) runDBCheck(ctx context.Context) error {
 	logging.Info("Direct MariaDB SQL check")
-	// The NodePort lives on the control-plane nodes. Dialling the jumpstart
-	// address when no master is configured would test the wrong host and report
-	// a misleading "database unreachable" error.
-	master, ok := t.cfg.FirstMaster()
-	if !ok {
+	// The NodePort lives on the control-plane nodes. Try every configured
+	// master so post-failover checks succeed even when master1 is down.
+	var masterIPs []string
+	for _, m := range t.cfg.Nodes.Masters {
+		if m.IP != "" {
+			masterIPs = append(masterIPs, m.IP)
+		}
+	}
+	if len(masterIPs) == 0 {
 		return fmt.Errorf("DB direct check requires a master node with an address")
 	}
-	dbHost := master.IP
-	masterHost := master.IP
 	dbPort := t.cfg.Database.Port
 	if dbPort == 0 {
 		dbPort = 30306
@@ -294,13 +296,24 @@ func (t *Traffic) runDBCheck(ctx context.Context) error {
 	if dbUser == "" {
 		dbUser = "wp_user"
 	}
-	if t.cfg.Database.Password == "" {
-		return fmt.Errorf("database.password is required for the --with-db check")
+	if err := config.RequireSecrets(config.RequiredSecret{Name: "database.password", Value: t.cfg.Database.Password}); err != nil {
+		return err
 	}
 
-	// End-to-end: the database NodePort must be reachable from the orchestrator.
-	if err := dialTCP(ctx, dbHost, dbPort, 10*time.Second); err != nil {
-		return fmt.Errorf("DB direct check failed: database NodePort %s is unreachable: %w", net.JoinHostPort(dbHost, strconv.Itoa(dbPort)), err)
+	// End-to-end: the database NodePort must be reachable from the orchestrator
+	// on at least one control-plane node.
+	var reachableMaster string
+	var lastDialErr error
+	for _, ip := range masterIPs {
+		if err := dialTCP(ctx, ip, dbPort, 10*time.Second); err == nil {
+			reachableMaster = ip
+			break
+		} else {
+			lastDialErr = err
+		}
+	}
+	if reachableMaster == "" {
+		return fmt.Errorf("DB direct check failed: database NodePort %d is unreachable on all masters: %w", dbPort, lastDialErr)
 	}
 
 	pool, err := newTrafficSSHPool(t.cfg)
@@ -309,7 +322,7 @@ func (t *Traffic) runDBCheck(ctx context.Context) error {
 	}
 	defer pool.Close()
 
-	if err := testDBQueries(ctx, pool, masterHost, dbUser, t.cfg.Database.Password, dbName); err != nil {
+	if err := testDBQueries(ctx, pool, reachableMaster, dbUser, t.cfg.Database.Password, dbName); err != nil {
 		return fmt.Errorf("DB direct queries failed: %w", err)
 	}
 	logging.Success("DB queries executed successfully")
@@ -342,20 +355,29 @@ func dialTCP(ctx context.Context, host string, port int, timeout time.Duration) 
 // that ships inside the pod image (reached through kubectl on a control-plane
 // node). A non-empty result proves WordPress data is loaded.
 func testDBQueries(ctx context.Context, pool ssh.Executor, master, user, password, dbName string) error {
+	if strings.ContainsAny(password, "\r\n\x00") {
+		return fmt.Errorf("database.password cannot contain line breaks or NUL bytes")
+	}
 	const query = "SELECT option_value FROM wp_options LIMIT 5"
 	// Resolve the pod by label so the check does not hard-code the StatefulSet
-	// ordinal, then run the client inside it (the only place a mysql client is
-	// guaranteed to exist). MYSQL_PWD avoids the password landing in argv.
+	// ordinal, then stream a [client] defaults-extra-file over stdin so the DB
+	// password never lands in host argv, container argv, or kube-apiserver
+	// pods/exec URL query parameters.
 	script := fmt.Sprintf(
 		"POD=$(kubectl get pod -n cms -l app=mariadb,role=database -o jsonpath='{.items[0].metadata.name}') && "+
-			"kubectl exec -n cms \"$POD\" -- env MYSQL_PWD=%s mysql -h 127.0.0.1 -P 3306 -u %s %s -N -B -e %s",
-		shell.Quote(password), shell.Quote(user), shell.Quote(dbName), shell.Quote(query))
+			"{ [ -n \"$POD\" ] || { echo 'no MariaDB pod found' >&2; exit 1; }; } && "+
+			"kubectl exec -i -n cms \"$POD\" -- mysql --defaults-extra-file=/dev/stdin -h 127.0.0.1 -P 3306 -u %s %s -N -B -e %s",
+		shell.Quote(user), shell.Quote(dbName), shell.Quote(query))
 
-	stdout, stderr, exitCode, err := pool.RunCommand(ctx, master, script)
+	escapedPass := strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(password)
+	defaultsFile := fmt.Sprintf("[client]\npassword=\"%s\"\n", escapedPass)
+
+	var stdout bytes.Buffer
+	stderr, exitCode, err := pool.RunCommandStdin(ctx, master, script, strings.NewReader(defaultsFile), &stdout)
 	if err != nil || exitCode != 0 {
 		return fmt.Errorf("query through MariaDB pod (exit %d): %v %s", exitCode, err, strings.TrimSpace(stderr))
 	}
-	if strings.TrimSpace(stdout) == "" {
+	if strings.TrimSpace(stdout.String()) == "" {
 		return fmt.Errorf("test query returned no data: wp_options is empty or the database is not loaded")
 	}
 	return nil

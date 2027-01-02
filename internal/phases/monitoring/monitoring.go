@@ -15,6 +15,7 @@ import (
 	"github.com/Aitor42/CMS-HA-Infrastructure/internal/phases"
 	"github.com/Aitor42/CMS-HA-Infrastructure/internal/phases/catalog"
 	"github.com/Aitor42/CMS-HA-Infrastructure/internal/retry"
+	"github.com/Aitor42/CMS-HA-Infrastructure/internal/shell"
 	"github.com/Aitor42/CMS-HA-Infrastructure/internal/ssh"
 )
 
@@ -96,26 +97,30 @@ func (p *Phase) Run(ctx context.Context) error {
 	}
 
 	logging.Info("Minting K3s bearer token for kubelet metrics...")
-	if len(p.cfg.Nodes.Masters) > 0 && p.cfg.Nodes.Masters[0].IP != "" {
-		masterIP := p.cfg.Nodes.Masters[0].IP
-
+	var masterIPs []string
+	for _, m := range p.cfg.Nodes.Masters {
+		if m.IP != "" {
+			masterIPs = append(masterIPs, m.IP)
+		}
+	}
+	if len(masterIPs) > 0 {
 		// The Prometheus ServiceAccount and its read-only RBAC live in
 		// kubernetes/monitoring/ and are applied by the kubernetes phase, so no
 		// cluster-admin binding is created here: this phase only mints the
-		// bearer token the scraper authenticates with. The mint is retried
-		// (the ServiceAccount may not exist yet) but stays non-fatal, like the
-		// exporter check above: a monitoring gap must not stop the deploy.
+		// bearer token the scraper authenticates with. Try every configured
+		// master so post-failover re-runs succeed even when master1 is down.
 		var token string
 		mintErr := retry.DoContext(ctx, retry.Config{MaxAttempts: 5, Interval: 5 * time.Second, Timeout: 60 * time.Second}, func(attemptCtx context.Context) error {
-			out, _, _, rerr := p.pool.RunCommand(attemptCtx, masterIP, "kubectl create token prometheus -n kube-system --duration=8760h")
-			if rerr != nil {
-				return rerr
+			var lastErr error
+			for _, masterIP := range masterIPs {
+				out, errOut, code, rerr := p.pool.RunCommand(attemptCtx, masterIP, "kubectl create token prometheus -n kube-system --duration=8760h")
+				if rerr == nil && code == 0 && strings.TrimSpace(out) != "" {
+					token = strings.TrimSpace(out)
+					return nil
+				}
+				lastErr = fmt.Errorf("master %s (exit %d): %v %s", masterIP, code, rerr, strings.TrimSpace(errOut))
 			}
-			if strings.TrimSpace(out) == "" {
-				return fmt.Errorf("kubectl returned an empty token")
-			}
-			token = strings.TrimSpace(out)
-			return nil
+			return lastErr
 		})
 		if mintErr != nil {
 			logging.Warn("could not mint the Prometheus bearer token, so kubelet metrics will be missing from this deployment: %v", mintErr)
@@ -125,8 +130,8 @@ func (p *Phase) Run(ctx context.Context) error {
 			// kubelet metrics API.
 			if err := p.pool.CopyContent(ctx, monitorIP, []byte(token+"\n"), "/etc/prometheus/k3s.token", 0600); err != nil {
 				logging.Warn("failed to update Prometheus token file: %v", err)
-			} else if _, _, _, rerr := p.pool.RunCommand(ctx, monitorIP, "chown prometheus:prometheus /etc/prometheus/k3s.token && systemctl reload prometheus"); rerr != nil {
-				logging.Warn("failed to reload prometheus with the new token: %v", rerr)
+			} else if _, errOut, code, rerr := p.pool.RunCommand(ctx, monitorIP, "chown prometheus:prometheus /etc/prometheus/k3s.token && systemctl reload prometheus"); rerr != nil || code != 0 {
+				logging.Warn("failed to reload prometheus with the new token (exit %d): %v %s", code, rerr, strings.TrimSpace(errOut))
 			}
 		}
 	}
@@ -149,8 +154,11 @@ func (p *Phase) Run(ctx context.Context) error {
 	// the phase hands a ready Grafana to verification.
 	verifyCmd := monitoringVerifyCommand
 	verifyErr := retry.DoContext(ctx, retry.Config{MaxAttempts: 12, Interval: 5 * time.Second, Timeout: 90 * time.Second}, func(attemptCtx context.Context) error {
-		_, _, _, rerr := p.pool.RunCommand(attemptCtx, monitorIP, verifyCmd)
-		return rerr
+		out, errOut, code, rerr := p.pool.RunCommand(attemptCtx, monitorIP, verifyCmd)
+		if rerr != nil || code != 0 {
+			return fmt.Errorf("exit %d: %v %s %s", code, rerr, strings.TrimSpace(out), strings.TrimSpace(errOut))
+		}
+		return nil
 	})
 	if verifyErr != nil {
 		return fmt.Errorf("monitoring services not ready: %w", verifyErr)
@@ -158,15 +166,15 @@ func (p *Phase) Run(ctx context.Context) error {
 
 	// The blackbox exporter is best-effort: its absence is a monitoring gap,
 	// not a deploy stopper (Prometheus simply marks the blackbox job down).
-	if _, _, _, err := p.pool.RunCommand(ctx, monitorIP, "systemctl is-active prometheus-blackbox-exporter"); err != nil {
-		logging.Warn("blackbox exporter is not active on the monitor node: %v", err)
+	if _, errOut, code, err := p.pool.RunCommand(ctx, monitorIP, "systemctl is-active prometheus-blackbox-exporter"); err != nil || code != 0 {
+		logging.Warn("blackbox exporter is not active on the monitor node (exit %d): %v %s", code, err, strings.TrimSpace(errOut))
 	}
 
 	logging.Info("Testing Prometheus API reachability...")
 	apiErr := retry.DoContext(ctx, retry.Config{MaxAttempts: 10, Interval: 5 * time.Second, Timeout: 60 * time.Second}, func(attemptCtx context.Context) error {
-		out, _, _, rerr := p.pool.RunCommand(attemptCtx, monitorIP, "curl -s http://localhost:9090/api/v1/status/buildinfo")
-		if rerr != nil {
-			return rerr
+		out, errOut, code, rerr := p.pool.RunCommand(attemptCtx, monitorIP, "curl -s http://localhost:9090/api/v1/status/buildinfo")
+		if rerr != nil || code != 0 {
+			return fmt.Errorf("exit %d: %v %s", code, rerr, strings.TrimSpace(errOut))
 		}
 		if !strings.Contains(out, "version") {
 			return fmt.Errorf("prometheus API invalid response: %s", out)
@@ -262,16 +270,18 @@ func (p *Phase) configureGrafanaAdmin(ctx context.Context, monitorIP string) err
 // CLI parses an argv password as a flag: a generated password starting with
 // "-" made the reset fail with "flag provided but not defined".
 func grafanaAdminResetCommand(envPath string) string {
+	quoted := shell.Quote(envPath)
 	return fmt.Sprintf(
-		"chown root:grafana %s && chmod 0640 %s && "+
-			"for i in $(seq 1 30); do systemctl is-active --quiet grafana-server && break; sleep 1; done; "+
+		"set -eo pipefail; chown root:grafana %s && chmod 0640 %s && "+
+			"(for i in $(seq 1 30); do systemctl is-active --quiet grafana-server && break; sleep 1; done; systemctl is-active --quiet grafana-server) && "+
 			"GRAFANA_CLI=$(command -v grafana 2>/dev/null || true); "+
 			"[ -x \"$GRAFANA_CLI\" ] || GRAFANA_CLI=/usr/sbin/grafana; "+
 			"[ -x \"$GRAFANA_CLI\" ] || GRAFANA_CLI=/usr/share/grafana/bin/grafana; "+
+			"[ -x \"$GRAFANA_CLI\" ] && "+
 			"sed -n 's/^GF_SECURITY_ADMIN_PASSWORD=//p' %s | "+
-			"\"$GRAFANA_CLI\" cli --homepath /usr/share/grafana --config /etc/grafana/grafana.ini "+
+			"runuser -u grafana -- \"$GRAFANA_CLI\" cli --homepath /usr/share/grafana --config /etc/grafana/grafana.ini "+
 			"admin reset-admin-password --password-from-stdin && systemctl restart grafana-server",
-		envPath, envPath, envPath)
+		quoted, quoted, quoted)
 }
 
 // grafanaAdminTransientLock reports whether the CLI failed because SQLite was
@@ -322,11 +332,15 @@ func deployAlertRules(ctx context.Context, pool ssh.Executor, monitorIP string) 
 	if err != nil {
 		return fmt.Errorf("read embedded alert rules: %w", err)
 	}
-	const path = "/etc/prometheus/alert-rules.yml"
-	if err := pool.CopyContent(ctx, monitorIP, rules, path, 0644); err != nil {
+	const (
+		path    = "/etc/prometheus/alert-rules.yml"
+		tmpPath = "/etc/prometheus/alert-rules.yml.staging"
+	)
+	if err := pool.CopyContent(ctx, monitorIP, rules, tmpPath, 0644); err != nil {
 		return fmt.Errorf("deploy alert rules: %w", err)
 	}
-	cmd := fmt.Sprintf("chown prometheus:prometheus %s && promtool check rules %s && systemctl reload prometheus", path, path)
+	cmd := fmt.Sprintf("trap 'rm -f %s' EXIT; promtool check rules %s && chown prometheus:prometheus %s && mv -f %s %s && systemctl reload prometheus",
+		tmpPath, tmpPath, tmpPath, tmpPath, path)
 	if _, stderr, code, rerr := pool.RunCommand(ctx, monitorIP, cmd); rerr != nil || code != 0 {
 		return fmt.Errorf("validate or reload Prometheus alert rules (exit %d): %v %s",
 			code, rerr, strings.TrimSpace(stderr))

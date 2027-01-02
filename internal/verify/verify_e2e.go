@@ -170,7 +170,11 @@ func (v *Verifier) checkCMS(ctx context.Context, vip string) e2eOutcome {
 	if attempted > 0 {
 		ratio = float64(success) / float64(attempted)
 	}
-	o.pass = attempted > 0 && ratio >= cmsBurstMinSuccessRatio
+	// An early abort from the consecutive-failure circuit breaker (or context
+	// cancellation) means the service broke mid-burst and must never pass even
+	// if earlier requests exceeded the success ratio threshold.
+	o.pass = attempted > 0 && ratio >= cmsBurstMinSuccessRatio &&
+		consecutiveFailures < cmsBurstMaxConsecutiveFailures && ctx.Err() == nil
 	o.detail = fmt.Sprintf("%d/%d requests OK (%.0f%%)", success, attempted, ratio*100)
 	if attempted < cmsBurstRequests {
 		o.detail += fmt.Sprintf(", stopped after %d attempts", attempted)
@@ -269,7 +273,8 @@ func httpGetWithClient(ctx context.Context, client *http.Client, rawURL, hostHea
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 256<<10))
 	if err != nil {
 		return resp.StatusCode, "", err
 	}

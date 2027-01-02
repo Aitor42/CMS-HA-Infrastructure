@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -63,26 +64,40 @@ func runBackupDrill(ctx context.Context, cfg *config.Config, pool ssh.Executor) 
 		return fmt.Errorf("no master node with an address is configured")
 	}
 
+	// Capture the freshness floor from the cluster master's clock BEFORE
+	// running the drill so orchestrator-vs-VM clock skew cannot cause false
+	// negatives, stale pre-drill metrics cannot pass, and a slow restore
+	// cannot age out the backup timestamp.
+	freshAfter := time.Now().Unix()
+	if out, _, code, err := pool.RunCommand(ctx, master.IP, "date +%s"); err == nil && code == 0 {
+		if ts, parseErr := strconv.ParseInt(strings.TrimSpace(out), 10, 64); parseErr == nil && ts > 0 {
+			freshAfter = ts
+		}
+	}
+
 	logging.Info("Drill: triggering the MariaDB backup CronJob on %s", master.Name)
 	backupJob, err := runCronJob(ctx, pool, master.IP, "mariadb-backup", "cms-backup-drill", 5*time.Minute)
+	if backupJob != "" {
+		defer deleteJob(ctx, pool, master.IP, backupJob)
+	}
 	if err != nil {
 		return err
 	}
-	defer deleteJob(ctx, pool, master.IP, backupJob)
 
 	logging.Info("Drill: triggering the restore-test CronJob on %s", master.Name)
 	restoreJob, err := runCronJob(ctx, pool, master.IP, "mariadb-restore-test", "cms-restore-drill", 10*time.Minute)
+	if restoreJob != "" {
+		defer deleteJob(ctx, pool, master.IP, restoreJob)
+	}
 	if err != nil {
 		return err
 	}
-	defer deleteJob(ctx, pool, master.IP, restoreJob)
 
 	monitor := cfg.Nodes.Monitor.IP
 	if monitor == "" {
 		return fmt.Errorf("no monitor node with an address is configured")
 	}
 	base := "http://" + monitor + ":9090"
-	freshAfter := time.Now().Add(-10 * time.Minute).Unix()
 	for _, series := range []string{
 		"cms_backup_last_success_timestamp_seconds",
 		"cms_backup_restore_last_success_timestamp_seconds",
@@ -114,10 +129,32 @@ func runCronJob(ctx context.Context, pool ssh.Executor, host, cron, prefix strin
 	if out, errOut, code, err := pool.RunCommand(ctx, host, cmd); err != nil || code != 0 {
 		return "", fmt.Errorf("create job from cronjob/%s (exit %d): %v %s%s", cron, code, err, strings.TrimSpace(out), strings.TrimSpace(errOut))
 	}
-	if !retry.Wait(ctx, timeout, 5*time.Second, func() bool {
-		out, _, _, err := pool.RunCommand(ctx, host, fmt.Sprintf("kubectl get job %s -n cms -o jsonpath='{.status.succeeded}'", name))
-		return err == nil && strings.TrimSpace(out) == "1"
+	pollCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	jobFailed := false
+	if !retry.Wait(pollCtx, timeout, 5*time.Second, func() bool {
+		// Use a non-whitespace delimiter: Kubernetes omits .status.succeeded
+		// when 0 (omitempty), so a space delimiter would collapse " True" into
+		// a single token and hide the Failed condition.
+		out, _, _, err := pool.RunCommand(pollCtx, host, fmt.Sprintf(
+			"kubectl get job %s -n cms -o jsonpath='{.status.succeeded}|{.status.conditions[?(@.type==\"Failed\")].status}'", name))
+		if err != nil {
+			return false
+		}
+		succeeded, failed, _ := strings.Cut(strings.TrimSpace(out), "|")
+		if strings.TrimSpace(succeeded) == "1" {
+			return true
+		}
+		if strings.TrimSpace(failed) == "True" {
+			jobFailed = true
+			cancel()
+			return false
+		}
+		return false
 	}) {
+		if jobFailed {
+			return name, fmt.Errorf("job %s failed\n%s", name, jobDiagnostics(ctx, pool, host, name))
+		}
 		return name, fmt.Errorf("job %s did not complete within %s\n%s", name, timeout, jobDiagnostics(ctx, pool, host, name))
 	}
 	return name, nil
@@ -126,10 +163,12 @@ func runCronJob(ctx context.Context, pool ssh.Executor, host, cron, prefix strin
 // jobDiagnostics collects why a drill job failed: the Job conditions, the Pod
 // state and the logs of every container (including init containers).
 func jobDiagnostics(ctx context.Context, pool ssh.Executor, host, name string) string {
+	diagCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
 	const tmpl = "kubectl describe job %[1]s -n cms 2>&1; " +
 		"echo '--- pods ---'; kubectl get pods -n cms -l job-name=%[1]s -o wide 2>&1; " +
 		"echo '--- logs ---'; kubectl logs -n cms -l job-name=%[1]s --all-containers --tail=80 2>&1"
-	out, errOut, _, err := pool.RunCommand(ctx, host, fmt.Sprintf(tmpl, name))
+	out, errOut, _, err := pool.RunCommand(diagCtx, host, fmt.Sprintf(tmpl, name))
 	if err != nil {
 		return fmt.Sprintf("diagnostics unavailable: %v", err)
 	}
@@ -146,9 +185,9 @@ func deleteJob(ctx context.Context, pool ssh.Executor, host, name string) {
 	}
 }
 
-// lbProbe is a variable so tests can stub reachability; production always
-// probes with httpcheck.LBReachable.
-var lbProbe = httpcheck.LBReachable
+// lbProbe is a variable so tests can stub reachability; production strictly
+// requires HTTPS (no plain-HTTP fallback) to verify TLS termination after rotation.
+var lbProbe = httpcheck.LBReachableHTTPS
 
 // The renewal reloads nginx before the drill asserts HTTPS. A single probe
 // raced the reload window once and failed the drill although the certificate
@@ -241,7 +280,11 @@ func checkNoFiringAlerts(ctx context.Context, cfg *config.Config) error {
 	if monitor == "" {
 		return fmt.Errorf("no monitor node with an address is configured")
 	}
-	base := "http://" + monitor + ":9090"
+	return checkNoFiringAlertsAt(ctx, "http://"+monitor+":9090")
+}
+
+func checkNoFiringAlertsAt(ctx context.Context, base string) error {
+	base = strings.TrimSuffix(base, "/")
 	query := url.Values{"query": {`ALERTS{alertstate="firing"}`}}
 
 	var firing []string
@@ -259,7 +302,9 @@ func checkNoFiringAlerts(ctx context.Context, cfg *config.Config) error {
 			return false
 		}
 		var payload struct {
-			Data struct {
+			Status string `json:"status"`
+			Error  string `json:"error"`
+			Data   struct {
 				Result []struct {
 					Metric map[string]string `json:"metric"`
 				} `json:"result"`
@@ -267,6 +312,10 @@ func checkNoFiringAlerts(ctx context.Context, cfg *config.Config) error {
 		}
 		if err := json.Unmarshal([]byte(body), &payload); err != nil {
 			queryErr = err
+			return false
+		}
+		if payload.Status != "success" {
+			queryErr = fmt.Errorf("prometheus query status %q: %s", payload.Status, payload.Error)
 			return false
 		}
 		for _, r := range payload.Data.Result {

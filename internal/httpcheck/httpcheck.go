@@ -38,7 +38,7 @@ func Get(ctx context.Context, rawURL, hostHeader string, timeout time.Duration, 
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
 		return resp.StatusCode, "", err
 	}
@@ -46,9 +46,14 @@ func Get(ctx context.Context, rawURL, hostHeader string, timeout time.Duration, 
 }
 
 // lbClient is shared across load-balancer reachability probes so its connection
-// pool is reused instead of being rebuilt on every call.
+// pool is reused instead of being rebuilt on every call. Redirects are not
+// followed so IP-pinned probes evaluate the target balancer directly instead of
+// resolving vhost DNS or bouncing to the VIP.
 var lbClient = &http.Client{
 	Timeout: 10 * time.Second,
+	CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	},
 	Transport: &http.Transport{
 		TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, // #nosec G402 -- lab LB serves the project CA
 	},
@@ -83,6 +88,7 @@ func lbReachable(ctx context.Context, lbIP, vhost string, schemes ...string) boo
 			continue
 		}
 		status := resp.StatusCode
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 256<<10))
 		resp.Body.Close()
 		if status == http.StatusOK || status == http.StatusMovedPermanently || status == http.StatusFound {
 			return true

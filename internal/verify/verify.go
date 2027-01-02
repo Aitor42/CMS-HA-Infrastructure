@@ -193,9 +193,10 @@ func (v *Verifier) phase00(ctx context.Context) CheckResult {
 
 func (v *Verifier) phase01(ctx context.Context) CheckResult {
 	// bind9 and named are aliases for the same resolver on Ubuntu 24.04;
-	// checking both tolerates whichever alias systemd registers.
-	cmd := `for unit in cobblerd apache2 isc-dhcp-server bind9 named tftpd-hpa; do systemctl is-active $unit 2>/dev/null; done | sort -u; echo "---CMS_DELIM---"; cobbler system list | wc -l`
-	out, _, _, err := v.ssh.RunCommand(ctx, v.cfg.Nodes.Jumpstart.IP, cmd)
+	// use --quiet so an inactive/absent alias never pollutes stdout, and
+	// require cobbler system list to exit 0.
+	cmd := `set -o pipefail; { for unit in cobblerd apache2 isc-dhcp-server tftpd-hpa; do systemctl is-active --quiet "$unit" && echo active || echo inactive; done; ((systemctl is-active --quiet bind9 || systemctl is-active --quiet named) && echo active || echo inactive); } | sort -u; echo "---CMS_DELIM---"; out=$(cobbler system list 2>/dev/null) && printf '%s\n' "$out" | awk 'NF { c++ } END { print c+0 }'`
+	out, _, code, err := v.ssh.RunCommand(ctx, v.cfg.Nodes.Jumpstart.IP, cmd)
 	parts := strings.Split(out, "---CMS_DELIM---")
 	servicesOut := ""
 	sysCount := ""
@@ -205,7 +206,7 @@ func (v *Verifier) phase01(ctx context.Context) CheckResult {
 	} else {
 		servicesOut = out
 	}
-	pass := err == nil && serviceStatesActive(servicesOut)
+	pass := err == nil && code == 0 && serviceStatesActive(servicesOut)
 	if sysCount == "0" || sysCount == "" {
 		pass = false
 	}
@@ -244,7 +245,10 @@ func countReadyNodes(nodesOut string) int {
 }
 
 func (v *Verifier) phase02(ctx context.Context) CheckResult {
-	cmd := `systemctl is-active puppetserver; echo "---CMS_DELIM---"; puppetserver ca list --all 2>/dev/null | grep -E 'Signed|\(SHA256\)' | wc -l`
+	// Count only entries under "Signed Certificates:" up to the next section
+	// header so the section heading itself and requested/revoked certs are
+	// never counted as signed certificates.
+	cmd := `systemctl is-active puppetserver; echo "---CMS_DELIM---"; puppetserver ca list --all 2>/dev/null | awk '/^Signed Certificates:/{s=1;next} /^[A-Za-z].*:/{s=0} s && /\(SHA256\)/{c++} END{print c+0}'`
 	out, _, _, err := v.ssh.RunCommand(ctx, v.cfg.Nodes.Jumpstart.IP, cmd)
 	parts := strings.Split(out, "---CMS_DELIM---")
 	svcOut := ""
@@ -328,6 +332,10 @@ func (v *Verifier) phase03(ctx context.Context) CheckResult {
 			cmsIPs = append(cmsIPs, cms.IP)
 		}
 	}
+	if len(cmsIPs) == 0 {
+		pass = false
+		issues = append(issues, "no CMS frontend nodes with an IP are configured")
+	}
 	resApache := v.ssh.RunParallel(ctx, cmsIPs, "systemctl is-active apache2 && mountpoint -q /var/www/html/wp-content/uploads")
 	for _, r := range resApache {
 		if r.Err != nil || r.ExitCode != 0 {
@@ -371,19 +379,17 @@ func certificateChainChecks(sans []string) string {
 }
 
 func (v *Verifier) phase04(ctx context.Context) CheckResult {
-	if len(v.cfg.Nodes.Masters) == 0 {
+	master, ok := v.cfg.FirstMaster()
+	if !ok {
 		return CheckResult{"Phase 04", "K3s & MariaDB Pod", false, "No master node configured"}
 	}
 
-	// Query the exact StatefulSet pod, not every pod carrying app=mariadb:
-	// backup and restore CronJob pods share that label and can be Running
-	// while the database itself is Pending or CrashLooping. The etcd members
-	// come from the ROLES column of the same nodes listing instead of a
-	// second selector call: three kubectl starts on a CPU-starved master
-	// blew the whole retry budget once (run 42496928670), and every extra
-	// round-trip widens that window. Parsing by name still keeps a stale
-	// node object from being mistaken for a live member.
-	cmd := `kubectl --request-timeout=10s get nodes --no-headers; echo "---CMS_DELIM---"; kubectl --request-timeout=10s get pod mariadb-0 -n cms -o jsonpath='{.status.phase}' 2>/dev/null || true`
+	// Query the exact StatefulSet pod (both phase and Ready condition), not
+	// every pod carrying app=mariadb: backup and restore CronJob pods share
+	// that label and can be Running while the database itself is Pending or
+	// CrashLooping. Preserve kubectl get nodes' exit status so API failures
+	// surface cleanly instead of being masked by `|| true`.
+	cmd := `nodes_out=$(kubectl --request-timeout=10s get nodes --no-headers) || exit $?; printf '%s\n---CMS_DELIM---\n' "$nodes_out"; kubectl --request-timeout=10s get pod mariadb-0 -n cms -o jsonpath='{.status.phase} {.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null || true`
 
 	expectedNodes := make([]config.NodeDetail, 0, len(v.cfg.Nodes.Masters)+len(v.cfg.Nodes.Workers))
 	expectedNodes = append(expectedNodes, v.cfg.Nodes.Masters...)
@@ -405,7 +411,7 @@ func (v *Verifier) phase04(ctx context.Context) CheckResult {
 	// past the 10s request timeouts (run 42496928670). Timeout is the overall
 	// budget shared by every attempt, not a per-attempt deadline.
 	_ = retry.DoContext(ctx, retry.Config{MaxAttempts: 40, Interval: 3 * time.Second, MaxInterval: 6 * time.Second, Timeout: 3 * time.Minute}, func(attemptCtx context.Context) error {
-		out, errOut, code, err := v.ssh.RunCommand(attemptCtx, v.cfg.Nodes.Masters[0].IP, cmd)
+		out, errOut, code, err := v.ssh.RunCommand(attemptCtx, master.IP, cmd)
 		parts := strings.Split(out, "---CMS_DELIM---")
 		nodesOut := out
 		podOut := ""
@@ -441,7 +447,8 @@ func (v *Verifier) phase04(ctx context.Context) CheckResult {
 			}
 		}
 
-		mariadbRunning = podOut == "Running"
+		podFields := strings.Fields(podOut)
+		mariadbRunning = len(podFields) >= 2 && podFields[0] == "Running" && podFields[1] == "True"
 		pass = err == nil && code == 0 && wantNodes > 0 &&
 			len(missingNodes) == 0 && len(missingEtcd) == 0 && mariadbRunning
 		if pass {
@@ -459,7 +466,7 @@ func (v *Verifier) phase04(ctx context.Context) CheckResult {
 		case len(missingEtcd) > 0:
 			problem = fmt.Sprintf("etcd members missing: %s", strings.Join(missingEtcd, ", "))
 		case !mariadbRunning:
-			problem = fmt.Sprintf("mariadb-0 is not Running (phase %q)", podOut)
+			problem = fmt.Sprintf("mariadb-0 is not Running and Ready (%q)", podOut)
 		default:
 			problem = "cluster check failed"
 		}
@@ -584,22 +591,58 @@ func (v *Verifier) phase06(ctx context.Context) CheckResult {
 }
 
 func (v *Verifier) phase07(ctx context.Context) CheckResult {
-	var masterIPs []string
+	var drbdIPs []string
 	for _, m := range v.cfg.Nodes.Masters {
 		if m.IP != "" {
-			masterIPs = append(masterIPs, m.IP)
+			drbdIPs = append(drbdIPs, m.IP)
+			if len(drbdIPs) == 2 {
+				break
+			}
 		}
 	}
-	if len(masterIPs) == 0 {
-		return CheckResult{"Phase 07", "DRBD Status", false, "No master nodes configured"}
+	if len(drbdIPs) < 2 {
+		return CheckResult{"Phase 07", "DRBD Status", false, "Requires at least 2 master nodes with IPs for DRBD"}
 	}
-	res := v.ssh.RunParallel(ctx, masterIPs, "drbdadm status cms_data 2>/dev/null || drbdadm status 2>/dev/null")
+	res := v.ssh.RunParallel(ctx, drbdIPs, "drbdadm role cms_data && drbdadm dstate cms_data && drbdadm cstate cms_data")
+	primaries := 0
+	secondaries := 0
+	var issues []string
 	for _, r := range res {
-		if r.Err == nil && (strings.Contains(r.Output, "Primary") || strings.Contains(r.Output, "Secondary") || strings.Contains(r.Output, "UpToDate")) {
-			return CheckResult{"Phase 07", "DRBD Status", true, fmt.Sprintf("Verified on %s", r.Host)}
+		if r.Err != nil || r.ExitCode != 0 {
+			issues = append(issues, fmt.Sprintf("%s: drbdadm failed", r.Host))
+			continue
+		}
+		lines := strings.Split(strings.TrimSpace(r.Output), "\n")
+		if len(lines) < 3 {
+			issues = append(issues, fmt.Sprintf("%s: incomplete DRBD state %q", r.Host, strings.TrimSpace(r.Output)))
+			continue
+		}
+		rolePair := strings.TrimSpace(lines[0])
+		dstate := strings.TrimSpace(lines[1])
+		cstate := strings.TrimSpace(lines[2])
+		localRole, _, _ := strings.Cut(rolePair, "/")
+		switch localRole {
+		case "Primary":
+			primaries++
+		case "Secondary":
+			secondaries++
+		default:
+			issues = append(issues, fmt.Sprintf("%s: unexpected role %q", r.Host, rolePair))
+		}
+		if dstate != "UpToDate/UpToDate" {
+			issues = append(issues, fmt.Sprintf("%s: dstate=%s", r.Host, dstate))
+		}
+		if cstate != "Connected" && cstate != "Established" {
+			issues = append(issues, fmt.Sprintf("%s: cstate=%s", r.Host, cstate))
 		}
 	}
-	return CheckResult{"Phase 07", "DRBD Status", false, "DRBD inactive or unreachable on masters"}
+	if primaries != 1 || secondaries != 1 {
+		issues = append(issues, fmt.Sprintf("expected 1 Primary and 1 Secondary, got %d Primary / %d Secondary", primaries, secondaries))
+	}
+	if len(issues) > 0 {
+		return CheckResult{"Phase 07", "DRBD Status", false, strings.Join(issues, "; ")}
+	}
+	return CheckResult{"Phase 07", "DRBD Status", true, fmt.Sprintf("Primary/Secondary UpToDate Connected (%s, %s)", drbdIPs[0], drbdIPs[1])}
 }
 
 // outputHasIPv4 reports whether `ip -4 -o addr show` output contains the given
