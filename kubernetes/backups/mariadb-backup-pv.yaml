@@ -22,6 +22,9 @@ spec:
   accessModes:
     - ReadWriteOnce
   persistentVolumeReclaimPolicy: Retain
+  claimRef:
+    namespace: cms
+    name: mariadb-backup-pvc
   hostPath:
     path: /mnt/data/mariadb-backups
     type: DirectoryOrCreate
@@ -38,6 +41,7 @@ metadata:
     purpose: backup
 spec:
   storageClassName: manual
+  volumeName: mariadb-backup-pv
   accessModes:
     - ReadWriteOnce
   resources:

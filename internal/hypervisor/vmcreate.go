@@ -220,9 +220,9 @@ func applyBootOrder(ctx context.Context, lv *libvirt.Client, name string) error 
 func ClientVMDefinition(ctx context.Context, cfg *config.Config, lv *libvirt.Client, name string) (config.NodeDetail, []libvirt.NetworkOpt, []libvirt.DiskOpt, error) {
 	if router := cfg.Nodes.Router; name == router.Name {
 		wanNet := "default"
-		if !lv.NetExists(ctx, "default") {
+		if !lv.NetExists(ctx, "default") || !lv.NetIsActive(ctx, "default") {
 			wanNet = "main"
-			logging.Warn("'default' network not available, using 'main' as WAN for router")
+			logging.Warn("'default' network not available or inactive, using 'main' as WAN for router")
 		}
 		nets := []libvirt.NetworkOpt{
 			{Network: "internal", Mac: router.MACInternal},

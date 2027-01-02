@@ -9,6 +9,7 @@ metadata:
     app: mariadb
 spec:
   storageClassName: manual
+  volumeName: mariadb-pv
   accessModes:
     - ReadWriteOnce
   # Must match the PV. Changing the request is rejected on an existing claim

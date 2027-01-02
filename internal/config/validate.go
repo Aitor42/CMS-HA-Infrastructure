@@ -246,6 +246,9 @@ func (c *Config) validateBackup() error {
 	if secret := c.Backup.SecretKey; secret != "" && (len(secret) < 16 || !garageSecretPattern.MatchString(secret)) {
 		return fmt.Errorf("backup.secret_key must be at least 16 printable ASCII characters without spaces")
 	}
+	if region := c.Backup.S3Region; region != "" && !garageRegionPattern.MatchString(region) {
+		return fmt.Errorf("backup.s3_region contains unsupported characters: %q", region)
+	}
 	return nil
 }
 
@@ -493,6 +496,7 @@ var grafanaPasswordPattern = regexp.MustCompile(`^[A-Za-z0-9._~-]+$`)
 // GARAGE_DEFAULT_ACCESS_KEY / GARAGE_DEFAULT_SECRET_KEY.
 var garageKeyPattern = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
 var garageSecretPattern = regexp.MustCompile(`^[\x21-\x7E]+$`)
+var garageRegionPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 
 // validUnixUser matches a conservative portable POSIX user name (lowercase
 // letters, digits, underscore and hyphen, not starting with a digit or hyphen).

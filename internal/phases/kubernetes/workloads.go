@@ -3,12 +3,17 @@ package kubernetes
 import (
 	"context"
 	"fmt"
+	"regexp"
+	"strings"
 	"time"
 
 	"github.com/Aitor42/CMS-HA-Infrastructure/internal/config"
 	"github.com/Aitor42/CMS-HA-Infrastructure/internal/logging"
 	"github.com/Aitor42/CMS-HA-Infrastructure/internal/retry"
+	"github.com/Aitor42/CMS-HA-Infrastructure/internal/shell"
 )
+
+var k3sManifestsDirPattern = regexp.MustCompile(`^/tmp/k3s-manifests\.[A-Za-z0-9]{6}$`)
 
 func (p *Phase) deployWorkloads(ctx context.Context, master1 config.NodeDetail) error {
 	manifestsDir, cleanup, err := p.prepareManifests(ctx, master1)
@@ -45,17 +50,23 @@ func (p *Phase) deployWorkloads(ctx context.Context, master1 config.NodeDetail) 
 // references (e.g. ../../base) resolve.
 func (p *Phase) prepareManifests(ctx context.Context, master1 config.NodeDetail) (string, func(), error) {
 	logging.Info("Applying Kubernetes Manifests (kustomize)...")
-	manifestsDir := "/tmp/k3s-manifests"
-	// Start from an empty directory: a resumed deploy may have left generated
-	// secrets or manifests from an earlier, failed run behind.
-	resetCmd := fmt.Sprintf("rm -rf %s && install -d -m 0700 %s", manifestsDir, manifestsDir)
-	if err := runChecked(ctx, p.pool, master1.IP, resetCmd, "reset private manifest directory"); err != nil {
-		return "", nil, err
+	// Create a unique private directory (0700) via mktemp instead of a fixed
+	// /tmp path so concurrent runs cannot collide or race on symlinks.
+	out, stderr, code, err := p.pool.RunCommand(ctx, master1.IP, "mktemp -d /tmp/k3s-manifests.XXXXXX")
+	if err != nil || code != 0 {
+		return "", nil, fmt.Errorf("create private manifest directory failed (exit %d): %v %s", code, err, strings.TrimSpace(stderr))
+	}
+	manifestsDir := strings.TrimSpace(out)
+	if !k3sManifestsDirPattern.MatchString(manifestsDir) {
+		return "", nil, fmt.Errorf("unexpected manifest directory path from mktemp: %q", manifestsDir)
 	}
 	cleanup := func() {
-		cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		defer cancel()
-		_, _, _, _ = p.pool.RunCommand(cleanupCtx, master1.IP, fmt.Sprintf("rm -rf %s", manifestsDir))
+		if _, errOut, rmCode, rmErr := p.pool.RunCommand(cleanupCtx, master1.IP, "rm -rf -- "+shell.Quote(manifestsDir)); rmErr != nil || rmCode != 0 {
+			logging.Warn("Failed to remove temporary manifest directory %s on %s (exit %d): %v %s",
+				manifestsDir, master1.IP, rmCode, rmErr, strings.TrimSpace(errOut))
+		}
 	}
 
 	if err := copyKustomizeTree(ctx, p.pool, master1.IP, manifestsDir); err != nil {
@@ -64,7 +75,7 @@ func (p *Phase) prepareManifests(ctx context.Context, master1 config.NodeDetail)
 	}
 
 	generatedDir := fmt.Sprintf("%s/generated", manifestsDir)
-	if err := runChecked(ctx, p.pool, master1.IP, fmt.Sprintf("install -d -m 0700 %s", generatedDir), "create generated manifest directory"); err != nil {
+	if err := runChecked(ctx, p.pool, master1.IP, "install -d -m 0700 -- "+shell.Quote(generatedDir), "create generated manifest directory"); err != nil {
 		cleanup()
 		return "", nil, err
 	}
@@ -117,31 +128,31 @@ func (p *Phase) uploadGeneratedManifests(ctx context.Context, master1 config.Nod
 // applyGeneratedManifests creates the namespace and credentials before any
 // workload can start against a missing Secret.
 func (p *Phase) applyGeneratedManifests(ctx context.Context, master1 config.NodeDetail, manifestsDir, secretPath, backupSecretPath, backupConfigPath string, backupsOn bool) error {
-	if err := runCheckedRetry(ctx, p.pool, master1.IP, fmt.Sprintf("kubectl apply -f %s/base/namespace.yaml", manifestsDir), "apply Kubernetes namespace"); err != nil {
+	if err := runCheckedRetry(ctx, p.pool, master1.IP, "kubectl apply -f "+shell.Quote(manifestsDir+"/base/namespace.yaml"), "apply Kubernetes namespace"); err != nil {
 		return err
 	}
-	if err := runCheckedRetry(ctx, p.pool, master1.IP, fmt.Sprintf("kubectl apply -f %s", secretPath), "apply MariaDB Secret"); err != nil {
+	if err := runCheckedRetry(ctx, p.pool, master1.IP, "kubectl apply -f "+shell.Quote(secretPath), "apply MariaDB Secret"); err != nil {
 		return err
 	}
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-	_, _, _, rmErr := p.pool.RunCommand(cleanupCtx, master1.IP, fmt.Sprintf("rm -f %s", secretPath))
+	_, _, rmCode, rmErr := p.pool.RunCommand(cleanupCtx, master1.IP, "rm -f -- "+shell.Quote(secretPath))
 	cancel()
-	if rmErr != nil {
-		return fmt.Errorf("failed to remove generated MariaDB Secret manifest %s: %w", secretPath, rmErr)
+	if rmErr != nil || rmCode != 0 {
+		return fmt.Errorf("failed to remove generated MariaDB Secret manifest %s (exit %d): %w", secretPath, rmCode, rmErr)
 	}
 
 	if backupsOn {
-		if err := runCheckedRetry(ctx, p.pool, master1.IP, fmt.Sprintf("kubectl apply -f %s", backupConfigPath), "apply backup ConfigMap"); err != nil {
+		if err := runCheckedRetry(ctx, p.pool, master1.IP, "kubectl apply -f "+shell.Quote(backupConfigPath), "apply backup ConfigMap"); err != nil {
 			return err
 		}
-		if err := runCheckedRetry(ctx, p.pool, master1.IP, fmt.Sprintf("kubectl apply -f %s", backupSecretPath), "apply backup Secret"); err != nil {
+		if err := runCheckedRetry(ctx, p.pool, master1.IP, "kubectl apply -f "+shell.Quote(backupSecretPath), "apply backup Secret"); err != nil {
 			return err
 		}
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-		_, _, _, rmErr := p.pool.RunCommand(cleanupCtx, master1.IP, fmt.Sprintf("rm -f %s", backupSecretPath))
+		_, _, rmCode, rmErr := p.pool.RunCommand(cleanupCtx, master1.IP, "rm -f -- "+shell.Quote(backupSecretPath))
 		cancel()
-		if rmErr != nil {
-			return fmt.Errorf("failed to remove generated backup Secret manifest %s: %w", backupSecretPath, rmErr)
+		if rmErr != nil || rmCode != 0 {
+			return fmt.Errorf("failed to remove generated backup Secret manifest %s (exit %d): %w", backupSecretPath, rmCode, rmErr)
 		}
 	}
 	return nil
@@ -151,7 +162,7 @@ func (p *Phase) applyKustomizeRoots(ctx context.Context, master1 config.NodeDeta
 	// Core platform via the lab kustomize overlay (base + overlays).
 	logging.Info("Applying base manifests with kustomize (kubectl apply -k overlays/lab)...")
 	err := retry.DoContext(ctx, retry.Config{MaxAttempts: 6, Interval: 5 * time.Second, Timeout: 60 * time.Second}, func(attemptCtx context.Context) error {
-		return runChecked(attemptCtx, p.pool, master1.IP, fmt.Sprintf("kubectl apply -k %s/overlays/lab", manifestsDir), "apply base kustomize overlay")
+		return runChecked(attemptCtx, p.pool, master1.IP, "kubectl apply -k "+shell.Quote(manifestsDir+"/overlays/lab"), "apply base kustomize overlay")
 	})
 	if err != nil {
 		return fmt.Errorf("failed to apply base kustomize overlay: %w", err)
@@ -160,13 +171,13 @@ func (p *Phase) applyKustomizeRoots(ctx context.Context, master1 config.NodeDeta
 	// Least-privilege scrape RBAC for Prometheus (ServiceAccount + read-only
 	// ClusterRole/binding). It lives in its own kustomize root because it
 	// targets kube-system, which the other roots rewrite via `namespace:`.
-	if err := runCheckedRetry(ctx, p.pool, master1.IP, fmt.Sprintf("kubectl apply -k %s/monitoring", manifestsDir), "apply Prometheus scrape RBAC"); err != nil {
+	if err := runCheckedRetry(ctx, p.pool, master1.IP, "kubectl apply -k "+shell.Quote(manifestsDir+"/monitoring"), "apply Prometheus scrape RBAC"); err != nil {
 		return err
 	}
 
 	// Off-DRBD backup stack (only when configured).
 	if backupsOn {
-		if err := runCheckedRetry(ctx, p.pool, master1.IP, fmt.Sprintf("kubectl apply -k %s/backups", manifestsDir), "apply backup kustomize root"); err != nil {
+		if err := runCheckedRetry(ctx, p.pool, master1.IP, "kubectl apply -k "+shell.Quote(manifestsDir+"/backups"), "apply backup kustomize root"); err != nil {
 			return err
 		}
 	}
@@ -209,19 +220,20 @@ func (p *Phase) removeBackupStack(ctx context.Context, master1 config.NodeDetail
 }
 
 func (p *Phase) waitForMariaDB(ctx context.Context, master1 config.NodeDetail) error {
-	logging.Info("Waiting for MariaDB pod to be Running...")
+	logging.Info("Waiting for MariaDB pod to be Ready...")
 	// The StatefulSet controller creates mariadb-0 asynchronously and
 	// `kubectl wait` fails outright when no pod matches yet, so wait for the
-	// pod object to appear before waiting on its phase.
+	// pod object to appear before waiting on its readiness condition.
 	err := retry.DoContext(ctx, retry.Config{MaxAttempts: 40, Interval: 3 * time.Second, MaxInterval: 10 * time.Second, Timeout: 2 * time.Minute}, func(attemptCtx context.Context) error {
 		return runChecked(attemptCtx, p.pool, master1.IP, "kubectl get pod mariadb-0 -n cms", "wait for the MariaDB pod to be created")
 	})
 	if err != nil {
 		return fmt.Errorf("mariadb pod was never created: %w", err)
 	}
-	// kubectl wait returns as soon as the pod reaches the Running phase.
-	if err := runCheckedRetry(ctx, p.pool, master1.IP, "kubectl wait --for=jsonpath='{.status.phase}'=Running pod mariadb-0 -n cms --timeout=300s", "wait for MariaDB pod"); err != nil {
-		return fmt.Errorf("mariadb pod failed to start: %w", err)
+	// Wait for condition=Ready (backed by startupProbe + readinessProbe) so
+	// MariaDB has finished InnoDB initialization and is serving TCP 3306.
+	if err := runCheckedRetry(ctx, p.pool, master1.IP, "kubectl wait --for=condition=Ready pod/mariadb-0 -n cms --timeout=300s", "wait for MariaDB pod"); err != nil {
+		return fmt.Errorf("mariadb pod failed to become Ready: %w", err)
 	}
 	return nil
 }
@@ -235,7 +247,7 @@ func (p *Phase) applyInitJob(ctx context.Context, master1 config.NodeDetail, man
 	if err := runCheckedRetry(ctx, p.pool, master1.IP, "kubectl delete job init-wordpress-db -n cms --ignore-not-found=true", "clear previous MariaDB initialization Job"); err != nil {
 		return err
 	}
-	if err := runCheckedRetry(ctx, p.pool, master1.IP, fmt.Sprintf("kubectl apply -k %s/jobs", manifestsDir), "apply MariaDB initialization Job"); err != nil {
+	if err := runCheckedRetry(ctx, p.pool, master1.IP, "kubectl apply -k "+shell.Quote(manifestsDir+"/jobs"), "apply MariaDB initialization Job"); err != nil {
 		return err
 	}
 

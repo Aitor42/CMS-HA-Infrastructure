@@ -120,22 +120,28 @@ func ensureDataDir(ctx context.Context, path string) error {
 	if err := os.MkdirAll(path, 0700); err != nil && !errors.Is(err, fs.ErrPermission) {
 		return err
 	}
-	if err := syscall.Access(path, 2); err == nil { // W_OK
-		return nil
-	}
-
-	args := []string{
-		"-n", "install", "-d", "-m", "0700",
-		"-o", strconv.Itoa(os.Getuid()),
-		"-g", strconv.Itoa(os.Getgid()),
-		path,
-	}
-	cmd := exec.CommandContext(ctx, "sudo", args...) // #nosec G204 -- fixed argv; the path comes from the configuration
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("sudo install -d %s failed: %w: %s", path, err, strings.TrimSpace(string(out)))
-	}
 	if err := syscall.Access(path, 2); err != nil {
-		return fmt.Errorf("%s is still not writable after sudo install: %w", path, err)
+		args := []string{
+			"-n", "install", "-d", "-m", "0700",
+			"-o", strconv.Itoa(os.Getuid()),
+			"-g", strconv.Itoa(os.Getgid()),
+			path,
+		}
+		cmd := exec.CommandContext(ctx, "sudo", args...) // #nosec G204 -- fixed argv; the path comes from the configuration
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return fmt.Errorf("sudo install -d %s failed: %w: %s", path, err, strings.TrimSpace(string(out)))
+		}
+		if err := syscall.Access(path, 2); err != nil {
+			return fmt.Errorf("%s is still not writable after sudo install: %w", path, err)
+		}
+	}
+	// Prepare dedicated meta/ and data/ subdirectories so the container mounts
+	// only its storage directories and never gains RW access to garage.env or
+	// garage.toml in the parent directory.
+	for _, sub := range []string{"meta", "data"} {
+		if err := os.MkdirAll(filepath.Join(path, sub), 0700); err != nil {
+			return fmt.Errorf("create Garage %s directory: %w", sub, err)
+		}
 	}
 	return nil
 }
@@ -162,11 +168,16 @@ func (p *Phase) writeGarageConfig(path string) error {
 		return err
 	}
 
+	region := p.cfg.BackupS3Region()
+	if strings.ContainsAny(region, "\"\\\r\n") {
+		return fmt.Errorf("backup.s3_region contains unsafe TOML characters: %q", region)
+	}
+
 	content := strings.NewReplacer(
 		"{{RPC_SECRET}}", rpcSecret,
 		"{{ADMIN_TOKEN}}", adminToken,
 		"{{METRICS_TOKEN}}", metricsToken,
-		"{{S3_REGION}}", p.cfg.BackupS3Region(),
+		"{{S3_REGION}}", region,
 		"{{S3_BIND_ADDR}}", p.cfg.HypervisorIP(),
 		"{{S3_PORT}}", strconv.Itoa(p.cfg.BackupS3Port()),
 	).Replace(string(tmpl))
@@ -238,11 +249,18 @@ func (p *Phase) writeGarageEnv(path string) error {
 // and the credential environment. The label written at creation time is compared
 // on the next deploy, so a changed bind address, region, secret or data
 // directory recreates the container instead of leaving it on the old volume.
+// garageMountLayout identifies the container bind-mount topology hashed into
+// cms.ha.backup-config-hash so upgrading an existing container from a parent
+// directory mount to isolated meta/ and data/ mounts forces recreation.
+const garageMountLayout = "mounts=meta,data"
+
 func garageConfigHash(image, dataDir, cfgPath, envPath string) (string, error) {
 	h := sha256.New()
 	_, _ = io.WriteString(h, image)
 	_, _ = h.Write([]byte{0})
 	_, _ = io.WriteString(h, dataDir)
+	_, _ = h.Write([]byte{0})
+	_, _ = io.WriteString(h, garageMountLayout)
 	for _, path := range []string{cfgPath, envPath} {
 		content, err := os.ReadFile(path)
 		if err != nil {
@@ -329,7 +347,8 @@ func (p *Phase) garageRunArgs(image, dataDir, cfgPath, envPath, configHash strin
 		"--restart", "unless-stopped",
 		"--network", "host",
 		"--label", "cms.ha.backup-config-hash=" + configHash,
-		"-v", fmt.Sprintf("%s:%s", dataDir, garageDataDir),
+		"-v", fmt.Sprintf("%s:%s", filepath.Join(dataDir, "meta"), filepath.Join(garageDataDir, "meta")),
+		"-v", fmt.Sprintf("%s:%s", filepath.Join(dataDir, "data"), filepath.Join(garageDataDir, "data")),
 		"-v", fmt.Sprintf("%s:%s:ro", cfgPath, garageConfigPath),
 		"--env-file", envPath,
 		image,
@@ -376,8 +395,21 @@ func (p *Phase) ensureBucket(ctx context.Context, runtime string) error {
 	// stale volume where the key was deleted into an actionable error instead
 	// of Garage's "Access key not found".
 	keyID := p.cfg.BackupAccessKey()
-	if _, err := p.output(ctx, runtime, "exec", containerName, "/garage", "key", "info", keyID); err != nil {
+	keyOut, err := p.output(ctx, runtime, "exec", containerName, "/garage", "key", "info", "--show-secret", keyID)
+	if err != nil {
 		return fmt.Errorf("garage access key %q does not exist (garage server --default-bucket creates it from GARAGE_DEFAULT_ACCESS_KEY): %w", keyID, err)
+	}
+	// Garage access keys are immutable in Garage's CRDT metadata table and
+	// deleting a key permanently tombstones its ID (it can never be recreated
+	// with the same ID). Fail closed if the stored secret does not match
+	// config.yaml (or cannot be verified) instead of leaving backups broken
+	// with 403 SignatureDoesNotMatch or tombstoning the key ID.
+	existingSecret, ok := parseGarageSecretKey(keyOut)
+	if !ok {
+		return fmt.Errorf("could not verify secret for Garage access key %q from `garage key info --show-secret` output", keyID)
+	}
+	if existingSecret != p.cfg.Backup.SecretKey {
+		return fmt.Errorf("garage access key %q already exists on this volume with a different secret key; Garage keys are immutable and deleted key IDs are permanently tombstoned — rotate backup.access_key to a new key ID alongside backup.secret_key (or recreate %s/meta)", keyID, p.cfg.BackupDataDir())
 	}
 	if _, err := p.output(ctx, runtime, "exec", containerName, "/garage", "bucket", "info", bucket); err != nil {
 		logging.Info("Creating Garage bucket %q...", bucket)
@@ -392,6 +424,23 @@ func (p *Phase) ensureBucket(ctx context.Context, runtime string) error {
 		return fmt.Errorf("failed to grant access key %q access to Garage bucket %q: %w", keyID, bucket, err)
 	}
 	return nil
+}
+
+// parseGarageSecretKey extracts the secret printed by `garage key info --show-secret`.
+func parseGarageSecretKey(out string) (string, bool) {
+	for _, line := range strings.Split(out, "\n") {
+		k, v, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(k), "Secret key") {
+			secret := strings.TrimSpace(v)
+			if secret != "" {
+				return secret, true
+			}
+		}
+	}
+	return "", false
 }
 
 // output runs a local command and returns its stdout, wrapping failures with

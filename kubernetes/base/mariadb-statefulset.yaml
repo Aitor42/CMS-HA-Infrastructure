@@ -79,20 +79,34 @@ spec:
               mountPath: /etc/mysql/conf.d/custom.cnf
               subPath: custom.cnf
               readOnly: true
+          startupProbe:
+            exec:
+              command:
+                - healthcheck.sh
+                - --su-mysql
+                - --connect
+                - --innodb_initialized
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 36
           livenessProbe:
             exec:
               command:
-                - mysqladmin
-                - ping
-            initialDelaySeconds: 30
+                - healthcheck.sh
+                - --su-mysql
+                - --connect
+                - --innodb_initialized
+            initialDelaySeconds: 10
             periodSeconds: 10
             timeoutSeconds: 5
           readinessProbe:
             exec:
               command:
-                - mysqladmin
-                - ping
-            initialDelaySeconds: 10
+                - healthcheck.sh
+                - --su-mysql
+                - --connect
+                - --innodb_initialized
+            initialDelaySeconds: 5
             periodSeconds: 5
             timeoutSeconds: 3
       volumes:

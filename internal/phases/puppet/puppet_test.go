@@ -500,6 +500,22 @@ func TestGeneratedHieraDataUsesTheConfiguredTopology(t *testing.T) {
 			t.Errorf("%s = %q, want %q", key, data[key], want)
 		}
 	}
+	if data["cms_ha::pki_ca_port"] != 8443 {
+		t.Errorf("cms_ha::pki_ca_port = %v, want 8443", data["cms_ha::pki_ca_port"])
+	}
+	cfgCustom := puppetTestConfig()
+	cfgCustom.PKI.CAPort = 9443
+	outCustom, err := (&Phase{cfg: cfgCustom}).generatedHieraData()
+	if err != nil {
+		t.Fatalf("generatedHieraData custom port: %v", err)
+	}
+	var dataCustom map[string]any
+	if err := yaml.Unmarshal(outCustom, &dataCustom); err != nil {
+		t.Fatalf("unmarshal custom Hiera: %v", err)
+	}
+	if dataCustom["cms_ha::pki_ca_port"] != 9443 {
+		t.Errorf("cms_ha::pki_ca_port = %v, want 9443", dataCustom["cms_ha::pki_ca_port"])
+	}
 	hosts, ok := data["cms_ha::hosts_content"].(string)
 	if !ok {
 		t.Fatalf("hosts_content must remain a string, got %T", data["cms_ha::hosts_content"])

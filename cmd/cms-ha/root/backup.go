@@ -68,7 +68,7 @@ func init() {
 			if !sqlIdentifier.MatchString(dbUser) || !sqlIdentifier.MatchString(dbName) {
 				return fmt.Errorf("database.user and database.name must contain only letters, digits, or underscores")
 			}
-			podCmd := "kubectl get pod -n cms -l app=mariadb --field-selector=status.phase=Running -o jsonpath='{.items[0].metadata.name}'"
+			podCmd := fmt.Sprintf("kubectl get pod -n cms -l %s --field-selector=status.phase=Running -o jsonpath='{.items[0].metadata.name}'", mariadbPodSelector)
 			podName, _, code, err := pool.RunCommand(ctx, masterIP, podCmd)
 			podName = strings.TrimSpace(podName)
 			if err != nil || code != 0 || !kubernetesPodName.MatchString(podName) {
@@ -122,6 +122,8 @@ func init() {
 	}
 	backupCmd.AddCommand(dbCmd)
 }
+
+const mariadbPodSelector = "app=mariadb,role=database"
 
 var sqlIdentifier = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
 var kubernetesPodName = regexp.MustCompile(`^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$`)

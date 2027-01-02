@@ -121,9 +121,10 @@ func TestNetplanScriptsRender(t *testing.T) {
 		"install -m 600 -o root -g root /tmp/staged.yaml \"$TARGET\"",
 		"BACKUP=/root/cms-netplan-backup",
 		"TARGET=/etc/netplan/99-cms-router.yaml",
+		`LOG="$BACKUP/netplan.log"`,
 		"-printf '%f '",
 		"netplan generate",
-		"netplan apply",
+		`nohup sh -c 'sleep 1; netplan apply >>"$1" 2>&1' _ "$LOG" </dev/null >/dev/null 2>&1 &`,
 		"CMS_NETPLAN_APPLY_STARTED",
 		"$BACKUP/.cms-backup-complete",
 	} {
@@ -131,14 +132,20 @@ func TestNetplanScriptsRender(t *testing.T) {
 			t.Errorf("bootstrap script is missing %q:\n%s", want, bootstrap)
 		}
 	}
+	if strings.Contains(bootstrap, "/tmp/cms-netplan.log") {
+		t.Errorf("bootstrap script still writes netplan log into world-writable /tmp:\n%s", bootstrap)
+	}
 	for _, want := range []string{
-		"rm -f /etc/netplan/99-cms-router.yaml",
-		"cp -a /root/cms-netplan-backup/. /etc/netplan/",
+		"rm -f /etc/netplan/99-cms-router.yaml /etc/cloud/cloud.cfg.d/99-cms-disable-network.cfg",
+		"find /root/cms-netplan-backup -maxdepth 1 -name '*.yaml' ! -name 'cms-router-netplan.yaml' -exec cp -a {} /etc/netplan/ \\;",
 		"CMS_NETPLAN_RESTORED",
 	} {
 		if !strings.Contains(restore, want) {
 			t.Errorf("restore script is missing %q:\n%s", want, restore)
 		}
+	}
+	if strings.Contains(restore, "cp -a /root/cms-netplan-backup/. /etc/netplan/") {
+		t.Errorf("restore script must not copy marker files into /etc/netplan:\n%s", restore)
 	}
 }
 
@@ -160,9 +167,19 @@ func TestRouterGatewayAddressesComeFromTheNetworkConfig(t *testing.T) {
 		t.Fatalf("addresses = %s / %s, want the configured gateways", intAddr, mainAddr)
 	}
 
+	// Empty gateway derives the first usable host from CIDR.
 	cfg.Network.Main.Gateway = ""
+	intAddr, mainAddr, err = routerGatewayAddresses(cfg)
+	if err != nil {
+		t.Fatalf("routerGatewayAddresses with empty main gateway: %v", err)
+	}
+	if intAddr != "10.10.0.1/24" || mainAddr != "10.20.0.1/16" {
+		t.Fatalf("derived addresses = %s / %s, want 10.10.0.1/24 and 10.20.0.1/16", intAddr, mainAddr)
+	}
+
+	cfg.Network.Main.CIDR = "not-a-cidr"
 	if _, _, err := routerGatewayAddresses(cfg); err == nil || !strings.Contains(err.Error(), "main-network") {
-		t.Fatalf("routerGatewayAddresses() = %v, want the missing main gateway error", err)
+		t.Fatalf("routerGatewayAddresses() = %v, want the invalid main CIDR error", err)
 	}
 }
 
@@ -191,6 +208,22 @@ func TestIfaceByMACRejectsAmbiguousOrInvalidResults(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("case-insensitive MAC lookup", func(t *testing.T) {
+		fake := &testutil.FakeExecutor{
+			RunFunc: func(_ context.Context, _, cmd string) (string, string, int, error) {
+				if !strings.Contains(cmd, "tolower($0) ~ /52:54:00:aa:bb:cc/") {
+					t.Errorf("MAC lookup is not case-insensitive: %s", cmd)
+				}
+				return "enp3s0\n", "", 0, nil
+			},
+		}
+		p := &Phase{pool: fake}
+		got, err := p.ifaceByMAC(t.Context(), "192.168.10.1", "52:54:00:AA:BB:CC")
+		if err != nil || got != "enp3s0" {
+			t.Fatalf("ifaceByMAC() = %q, %v; want enp3s0", got, err)
+		}
+	})
 }
 
 func TestProbeFromDoesNotLetWgetRetryABlackholedRoute(t *testing.T) {

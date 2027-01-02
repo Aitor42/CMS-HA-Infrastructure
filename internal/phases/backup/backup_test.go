@@ -32,9 +32,11 @@ printf '%s\n' "$*" >> "$FAKE_RUNTIME_LOG"
 case "$*" in
   inspect*) printf '%s\n' "${FAKE_INSPECT_OUTPUT:-}"; exit "${FAKE_INSPECT_EXIT:-0}" ;;
   "rm -f cms-garage") exit "${FAKE_RM_EXIT:-0}" ;;
+  restart*) exit 0 ;;
   run*) exit "${FAKE_RUN_EXIT:-0}" ;;
   start*) exit 0 ;;
-  *"key info"*) exit "${FAKE_KEY_EXIT:-0}" ;;
+  *"key info"*) printf '%s\n' "${FAKE_KEY_INFO_OUTPUT-Secret key: test-secret-key}"; exit "${FAKE_KEY_EXIT:-0}" ;;
+  *"key delete"*) exit "${FAKE_KEY_DELETE_EXIT:-0}" ;;
   *"bucket info"*) exit "${FAKE_INFO_EXIT:-0}" ;;
   *"bucket create"*) exit "${FAKE_CREATE_EXIT:-0}" ;;
   *"bucket allow"*) exit "${FAKE_ALLOW_EXIT:-0}" ;;
@@ -84,6 +86,15 @@ func TestGarageRunArgsUseHostNetwork(t *testing.T) {
 	}
 	if !strings.Contains(joined, "cms.ha.backup-config-hash=abc123") {
 		t.Errorf("the container must carry the config hash label, got: %s", joined)
+	}
+	// Only meta/ and data/ may be mounted RW; garage.env and garage.toml must
+	// stay outside the container's RW data mount.
+	if !strings.Contains(joined, "-v /var/lib/cms-garage/meta:/var/lib/garage/meta") ||
+		!strings.Contains(joined, "-v /var/lib/cms-garage/data:/var/lib/garage/data") {
+		t.Errorf("Garage must mount meta/ and data/ individually, got: %s", joined)
+	}
+	if strings.Contains(joined, "-v /var/lib/cms-garage:/var/lib/garage ") {
+		t.Errorf("Garage must not mount the parent dir containing garage.env RW: %s", joined)
 	}
 }
 
@@ -229,6 +240,42 @@ func TestEnsureBucketGrantsAccessAndFailsWhenItCannot(t *testing.T) {
 	err = p.ensureBucket(ctx, runtime)
 	if err == nil || !strings.Contains(err.Error(), "does not exist") {
 		t.Fatalf("ensureBucket() = %v, want the missing-key error", err)
+	}
+}
+
+func TestEnsureBucketFailsClosedOnStaleOrUnreadableSecret(t *testing.T) {
+	ctx := context.Background()
+	runtime := fakeRuntime(t)
+	p := &Phase{cfg: testConfig()}
+
+	t.Run("stale secret fails without tombstoning key", func(t *testing.T) {
+		t.Setenv("FAKE_KEY_EXIT", "0")
+		t.Setenv("FAKE_KEY_INFO_OUTPUT", "Key ID: test-access-key\nSecret key: old-stale-secret")
+		err := p.ensureBucket(ctx, runtime)
+		if err == nil || !strings.Contains(err.Error(), "different secret key") || !strings.Contains(err.Error(), "backup.access_key") {
+			t.Fatalf("ensureBucket() = %v, want immutable-key mismatch error", err)
+		}
+		if log := runtimeLog(t); strings.Contains(log, "key delete") {
+			t.Errorf("ensureBucket must never run key delete (Garage permanently tombstones deleted IDs):\n%s", log)
+		}
+	})
+
+	t.Run("missing Secret key line fails closed", func(t *testing.T) {
+		t.Setenv("FAKE_KEY_EXIT", "0")
+		t.Setenv("FAKE_KEY_INFO_OUTPUT", "Key ID: test-access-key")
+		err := p.ensureBucket(ctx, runtime)
+		if err == nil || !strings.Contains(err.Error(), "could not verify secret") {
+			t.Fatalf("ensureBucket() = %v, want unreadable-secret error", err)
+		}
+	})
+}
+
+func TestWriteGarageConfigRejectsUnsafeRegion(t *testing.T) {
+	cfg := testConfig()
+	cfg.Backup.S3Region = "garage\"\n[evil]"
+	p := &Phase{cfg: cfg}
+	if err := p.writeGarageConfig(filepath.Join(t.TempDir(), "garage.toml")); err == nil || !strings.Contains(err.Error(), "s3_region") {
+		t.Fatalf("writeGarageConfig() = %v, want unsafe s3_region error", err)
 	}
 }
 

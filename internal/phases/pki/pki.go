@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -21,6 +22,8 @@ import (
 	"github.com/Aitor42/CMS-HA-Infrastructure/internal/shell"
 	"github.com/Aitor42/CMS-HA-Infrastructure/internal/ssh"
 )
+
+var pkiCertDirPattern = regexp.MustCompile(`^/root/\.step/lb-cert\.[A-Za-z0-9]{6}$`)
 
 // Phase implements the PKI setup phase.
 type Phase struct {
@@ -100,14 +103,19 @@ func (p *Phase) Run(ctx context.Context) error {
 // failures; a single failed connection must not abort a whole deployment.
 func (p *Phase) installStepTools(ctx context.Context, jumpIP string) error {
 	logging.Info("Installing step-cli and step-ca on Jumpstart...")
-	installCmd := fmt.Sprintf(`set -e
+	if err := p.pool.WaitForAptLock(ctx, jumpIP); err != nil {
+		return fmt.Errorf("apt lock wait before installing step tools: %w", err)
+	}
+	installCmd := fmt.Sprintf(`set -euo pipefail
 if ! command -v step >/dev/null 2>&1 || ! command -v step-ca >/dev/null 2>&1; then
 	ARCH=$(dpkg --print-architecture 2>/dev/null || echo "amd64")
+	tmpdir=$(mktemp -d)
+	trap 'rm -rf "$tmpdir"' EXIT
 	install_deb() {
 		out="$1"; shift
 		for url in "$@"; do
 			if wget -q --tries=5 --timeout=30 --waitretry=5 --retry-connrefused "$url" -O "$out"; then
-				dpkg -i "$out" || apt-get install -f -y
+				dpkg -i "$out" || DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 install -f -y
 				rm -f "$out"
 				return 0
 			fi
@@ -115,8 +123,8 @@ if ! command -v step >/dev/null 2>&1 || ! command -v step-ca >/dev/null 2>&1; th
 		done
 		return 1
 	}
-	install_deb /tmp/step-cli.deb %s
-	install_deb /tmp/step-ca.deb %s
+	install_deb "$tmpdir/step-cli.deb" %s
+	install_deb "$tmpdir/step-ca.deb" %s
 fi
 command -v step >/dev/null 2>&1 || { echo "step CLI missing after installation" >&2; exit 1; }
 command -v step-ca >/dev/null 2>&1 || { echo "step-ca missing after installation" >&2; exit 1; }`,
@@ -133,24 +141,36 @@ command -v step-ca >/dev/null 2>&1 || { echo "step-ca missing after installation
 func (p *Phase) initCA(ctx context.Context, jumpIP, caPass string, caPort int, caDomain string) error {
 	logging.Info("Initializing step-ca...")
 
-	// Prepare step directory and write password file securely with 0600 permissions
-	if _, _, _, err := p.pool.RunCommand(ctx, jumpIP, "mkdir -p /root/.step && chmod 700 /root/.step"); err != nil {
-		return fmt.Errorf("failed to prepare step directory: %w", err)
+	// Prepare step directory with 0700 permissions.
+	if _, _, code, err := p.pool.RunCommand(ctx, jumpIP, "mkdir -p /root/.step && chmod 700 /root/.step"); err != nil || code != 0 {
+		return fmt.Errorf("failed to prepare step directory (exit %d): %w", code, err)
 	}
-	if err := p.pool.CopyContent(ctx, jumpIP, []byte(caPass+"\n"), "/root/.step/password.txt", 0600); err != nil {
-		return fmt.Errorf("failed to upload CA password: %w", err)
+	// Do not overwrite /root/.step/password.txt if the CA has already been
+	// initialized: overwriting it with a different password breaks step-ca
+	// restarts against the existing encrypted intermediate key.
+	caExistsOut, _, _, err := p.pool.RunCommand(ctx, jumpIP, "[ -f /root/.step/certs/root_ca.crt ] && echo exists || true")
+	if err != nil {
+		return fmt.Errorf("failed to inspect existing CA state: %w", err)
+	}
+	if strings.TrimSpace(caExistsOut) != "exists" {
+		if err := p.pool.CopyContent(ctx, jumpIP, []byte(caPass+"\n"), "/root/.step/password.txt", 0600); err != nil {
+			return fmt.Errorf("failed to upload CA password: %w", err)
+		}
 	}
 
 	initCmd := fmt.Sprintf(`export STEPPATH=/root/.step && \
-[ -f /root/.step/certs/root_ca.crt ] || step ca init --name="%s" --dns="%s,%s" \
---address=":%d" --provisioner="admin" --password-file=/root/.step/password.txt --with-ca-url="https://%s:%d" --deployment-type=standalone`,
-		p.cfg.PKICommonName(), caDomain, jumpIP, caPort, jumpIP, caPort)
+[ -f /root/.step/certs/root_ca.crt ] || step ca init --name=%s --dns=%s \
+--address=%s --provisioner=admin --password-file=/root/.step/password.txt --with-ca-url=%s --deployment-type=standalone`,
+		shell.Quote(p.cfg.PKICommonName()),
+		shell.Quote(caDomain+","+jumpIP),
+		shell.Quote(fmt.Sprintf(":%d", caPort)),
+		shell.Quote(fmt.Sprintf("https://%s:%d", jumpIP, caPort)))
 
 	// Idempotency is guaranteed by the `[ -f ... ] ||` guard inside initCmd:
 	// when the root CA already exists, `step ca init` is not executed and the
 	// command exits 0. Any non-zero exit here is therefore a real failure.
 	initOut, initErr, initCode, err := p.pool.RunCommand(ctx, jumpIP, initCmd)
-	if initCode != 0 {
+	if err != nil || initCode != 0 {
 		return fmt.Errorf("failed to initialize step-ca (exit %d): %v %s%s", initCode, err, strings.TrimSpace(initOut), strings.TrimSpace(initErr))
 	}
 	return nil
@@ -203,7 +223,8 @@ func (p *Phase) raiseProvisionerDurations(ctx context.Context, jumpIP, caDomain 
 	certHours := p.cfg.LBTLSCertLifetimeHours()
 	durationsCmd := fmt.Sprintf(`export STEPPATH=/root/.step && step ca provisioner update admin \
 --x509-min-dur 24h --x509-default-dur %dh --x509-max-dur %dh \
---ca-url "https://%s:%d" --root /root/.step/certs/root_ca.crt`, certHours, config.MaxPKICertLifetimeHours, caDomain, caPort)
+--ca-url %s --root /root/.step/certs/root_ca.crt`,
+		certHours, config.MaxPKICertLifetimeHours, shell.Quote(fmt.Sprintf("https://%s:%d", caDomain, caPort)))
 	if updOut, updErr, updCode, err := p.pool.RunCommand(ctx, jumpIP, durationsCmd); err != nil || updCode != 0 {
 		return fmt.Errorf("failed to raise the CA provisioner x509 durations to %dh (exit %d): %v %s%s",
 			certHours, updCode, err, strings.TrimSpace(updOut), strings.TrimSpace(updErr))
@@ -225,10 +246,15 @@ func (p *Phase) distributeRootCA(ctx context.Context, jumpIP string) error {
 	}
 
 	var allIPs []string
+	seen := make(map[string]bool)
 	for _, node := range p.cfg.AllNodes() {
-		if node.IP != "" && node.IP != jumpIP {
+		if node.IP != "" && !seen[node.IP] {
+			seen[node.IP] = true
 			allIPs = append(allIPs, node.IP)
 		}
+	}
+	if jumpIP != "" && !seen[jumpIP] {
+		allIPs = append(allIPs, jumpIP)
 	}
 
 	tasks := make(map[string]func(ctx context.Context, pool ssh.Executor) error)
@@ -311,25 +337,37 @@ func (p *Phase) issueLoadBalancerCertificates(ctx context.Context) error {
 		caDomain = "ca.internal.local"
 	}
 	caPort := caPortOrDefault(p.cfg.PKI.CAPort)
-	if err := p.issueLBCertificate(ctx, jumpIP, subject, caDomain, caPort, certHours, sanFlags); err != nil {
-		return err
-	}
 
-	certPEM, keyPEM, err := p.readIssuedLBCertificate(ctx, jumpIP)
-	if err != nil {
-		return err
+	// Stage the issued leaf cert and private key inside a fresh 0700 directory
+	// under /root/.step (never world-traversable /tmp) and arm the cleanup
+	// defer BEFORE issuance so any mid-step failure or cancellation still
+	// removes the key from the CA host.
+	dirOut, dirErr, dirCode, err := p.pool.RunCommand(ctx, jumpIP, "mktemp -d /root/.step/lb-cert.XXXXXX")
+	if err != nil || dirCode != 0 {
+		return fmt.Errorf("failed to create private staging dir for LB certificate (exit %d): %v %s", dirCode, err, strings.TrimSpace(dirErr))
 	}
-	// Wipe the CA-host copies as soon as they have been read: the key must only
-	// live on the balancers, including when the validation below rejects it.
-	// The cleanup must outlive a cancelled deploy, otherwise the private key is
-	// left behind on the jumpstart when the caller gives up mid-phase.
+	certDir := strings.TrimSpace(dirOut)
+	if !pkiCertDirPattern.MatchString(certDir) {
+		return fmt.Errorf("unexpected staging directory path from mktemp: %q", certDir)
+	}
 	defer func() {
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer cancel()
-		if _, _, _, err := p.pool.RunCommand(cleanupCtx, jumpIP, "rm -f /tmp/cms-lb.crt /tmp/cms-lb.key"); err != nil {
-			logging.Warn("Failed to remove the load-balancer key material from %s: %v", jumpIP, err)
+		if _, errOut, rmCode, err := p.pool.RunCommand(cleanupCtx, jumpIP, "rm -rf -- "+shell.Quote(certDir)); err != nil || rmCode != 0 {
+			logging.Warn("Failed to remove the load-balancer key material from %s (exit %d): %v %s", jumpIP, rmCode, err, strings.TrimSpace(errOut))
 		}
 	}()
+	certPath := certDir + "/cms-lb.crt"
+	keyPath := certDir + "/cms-lb.key"
+
+	if err := p.issueLBCertificate(ctx, jumpIP, subject, certPath, keyPath, caDomain, caPort, certHours, sanFlags); err != nil {
+		return err
+	}
+
+	certPEM, keyPEM, err := p.readIssuedLBCertificate(ctx, jumpIP, certPath, keyPath)
+	if err != nil {
+		return err
+	}
 
 	// Never install a certificate the balancer cannot actually serve. step-ca
 	// only adds the subject to the SAN extension when no --san flag is given,
@@ -381,11 +419,13 @@ func (p *Phase) lbCertSANFlags() (string, error) {
 	return sanFlags.String(), nil
 }
 
-func (p *Phase) issueLBCertificate(ctx context.Context, jumpIP, subject, caDomain string, caPort, certHours int, sanFlags string) error {
-	issueCmd := fmt.Sprintf(`export STEPPATH=/root/.step && step ca certificate "%s" /tmp/cms-lb.crt /tmp/cms-lb.key \
---ca-url "https://%s:%d" --root /root/.step/certs/root_ca.crt \
+func (p *Phase) issueLBCertificate(ctx context.Context, jumpIP, subject, certPath, keyPath, caDomain string, caPort, certHours int, sanFlags string) error {
+	issueCmd := fmt.Sprintf(`export STEPPATH=/root/.step && step ca certificate %s %s %s \
+--ca-url %s --root /root/.step/certs/root_ca.crt \
 --provisioner admin --password-file /root/.step/password.txt \
---not-after %dh --force%s`, subject, caDomain, caPort, certHours, sanFlags)
+--not-after %dh --force%s`,
+		shell.Quote(subject), shell.Quote(certPath), shell.Quote(keyPath),
+		shell.Quote(fmt.Sprintf("https://%s:%d", caDomain, caPort)), certHours, sanFlags)
 
 	if out, errOut, code, err := p.pool.RunCommand(ctx, jumpIP, issueCmd); err != nil || code != 0 {
 		return fmt.Errorf("failed to issue load-balancer certificate (exit %d): %v %s%s",
@@ -396,10 +436,11 @@ func (p *Phase) issueLBCertificate(ctx context.Context, jumpIP, subject, caDomai
 
 // readIssuedLBCertificate reads the certificate and key in a single session,
 // separated by a marker, so the CA host does not need a second round trip.
-func (p *Phase) readIssuedLBCertificate(ctx context.Context, jumpIP string) (string, string, error) {
-	bundle, _, _, err := p.pool.RunCommand(ctx, jumpIP, "cat /tmp/cms-lb.crt; printf '\\n===CMSKEY===\\n'; cat /tmp/cms-lb.key")
-	if err != nil {
-		return "", "", fmt.Errorf("failed to read issued certificate: %w", err)
+func (p *Phase) readIssuedLBCertificate(ctx context.Context, jumpIP, certPath, keyPath string) (string, string, error) {
+	cmd := fmt.Sprintf("cat -- %s; printf '\\n===CMSKEY===\\n'; cat -- %s", shell.Quote(certPath), shell.Quote(keyPath))
+	bundle, _, code, err := p.pool.RunCommand(ctx, jumpIP, cmd)
+	if err != nil || code != 0 {
+		return "", "", fmt.Errorf("failed to read issued certificate (exit %d): %w", code, err)
 	}
 	certPEM, keyPEM, ok := strings.Cut(bundle, "===CMSKEY===")
 	certPEM = strings.TrimSpace(certPEM)
@@ -562,10 +603,12 @@ func (p *Phase) installLBCertificate(ctx context.Context, lbs []config.NodeDetai
 // non-default pki.domain/ca_port/ca_name reaches the renewal timer without
 // duplicating the configuration in Puppet.
 func (p *Phase) installLBEnvironment(ctx context.Context, lbs []config.NodeDetail, caDomain string, caPort int) error {
-	env := fmt.Sprintf("CMS_CA_URL=%s\nCMS_ROOT_CA=%s\nCMS_CA_NAME=%s\n",
+	renewWithin := fmt.Sprintf("%dh", lbCertRenewWithinHours(p.cfg))
+	env := fmt.Sprintf("CMS_CA_URL=%s\nCMS_ROOT_CA=%s\nCMS_CA_NAME=%s\nCMS_RENEW_WITHIN=%s\n",
 		shell.Quote(fmt.Sprintf("https://%s:%d", caDomain, caPort)),
 		shell.Quote("/usr/local/share/ca-certificates/cms_root_ca.crt"),
-		shell.Quote(p.cfg.PKICommonName()))
+		shell.Quote(p.cfg.PKICommonName()),
+		shell.Quote(renewWithin))
 	for _, lb := range lbs {
 		if lb.IP == "" {
 			continue
@@ -575,6 +618,28 @@ func (p *Phase) installLBEnvironment(ctx context.Context, lbs []config.NodeDetai
 		}
 	}
 	return nil
+}
+
+// lbCertRenewWithinHours computes a renewal window that stays strictly below
+// the certificate's configured lifetime (step rejects --expires-in >= lifetime)
+// while still triggering renewal before the verify phase's cert_min_valid_days
+// threshold.
+func lbCertRenewWithinHours(cfg *config.Config) int {
+	lifetime := cfg.LBTLSCertLifetimeHours()
+	renew := lifetime / 3
+	if renew > 720 {
+		renew = 720
+	}
+	if minHours := cfg.LBTLSCertMinValidDays() * 24; minHours > renew {
+		renew = minHours
+	}
+	if renew >= lifetime {
+		renew = lifetime - 1
+	}
+	if renew < 1 {
+		renew = 1
+	}
+	return renew
 }
 
 // stepReleaseURLs returns the candidate download URLs for a step release. Both

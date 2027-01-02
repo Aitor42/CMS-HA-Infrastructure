@@ -41,6 +41,8 @@ func TestKubernetesPhaseRun(t *testing.T) {
 	fake := &testutil.FakeExecutor{
 		RunFunc: func(_ context.Context, _ string, cmd string) (string, string, int, error) {
 			switch {
+			case strings.Contains(cmd, "mktemp -d /tmp/k3s-manifests.XXXXXX"):
+				return "/tmp/k3s-manifests.AbCd12\n", "", 0, nil
 			case strings.Contains(cmd, "cat /var/lib/rancher/k3s/server/node-token"):
 				return "K10test::server:token\n", "", 0, nil
 			case strings.Contains(cmd, "kubectl get nodes --no-headers"):
@@ -63,8 +65,8 @@ func TestKubernetesPhaseRun(t *testing.T) {
 	if !hasCommand(fake.Commands, master1, "INSTALL_K3S_SKIP_START=true") {
 		t.Error("master1 install still blocks on systemctl restart")
 	}
-	if !hasCommand(fake.Commands, master1, "systemctl start k3s --no-block") {
-		t.Error("master1 was not started with --no-block")
+	if !hasCommand(fake.Commands, master1, "systemctl restart 'k3s' --no-block") {
+		t.Error("master1 was not configured to restart k3s with --no-block on change")
 	}
 	for _, ip := range []string{"192.168.10.12", "192.168.10.13", "192.168.10.21"} {
 		if got := string(fake.Files[ip]["/root/.k3s-join-token"]); got != "K10test::server:token" {
@@ -109,7 +111,7 @@ func TestKubernetesPhaseRun(t *testing.T) {
 	if len(fake.CopiedTars) != 1 {
 		t.Errorf("copied %d kustomize tarballs, want 1", len(fake.CopiedTars))
 	}
-	if len(fake.Files[master1]["/tmp/k3s-manifests/generated/mariadb-secret.yaml"]) == 0 {
+	if len(fake.Files[master1]["/tmp/k3s-manifests.AbCd12/generated/mariadb-secret.yaml"]) == 0 {
 		t.Error("MariaDB Secret manifest was not uploaded")
 	}
 	for _, want := range []string{
@@ -118,15 +120,16 @@ func TestKubernetesPhaseRun(t *testing.T) {
 		"overlays/lab",
 		"monitoring",
 		"jobs",
+		"kubectl wait --for=condition=Ready pod/mariadb-0 -n cms",
 		"kubectl delete job init-wordpress-db",
 		"kubectl wait --for=condition=complete job/init-wordpress-db",
-		"rm -rf /tmp/k3s-manifests",
+		"rm -rf -- '/tmp/k3s-manifests.AbCd12'",
 	} {
 		if !hasCommand(fake.Commands, master1, want) {
 			t.Errorf("master1 never ran %q", want)
 		}
 	}
-	if hasCommand(fake.Commands, master1, "apply -k /tmp/k3s-manifests/backups") {
+	if hasCommand(fake.Commands, master1, "apply -k '/tmp/k3s-manifests.AbCd12/backups'") {
 		t.Error("backup root applied with backups disabled")
 	}
 }
@@ -136,6 +139,8 @@ func TestKubernetesPhaseIgnoresStaleEtcdNode(t *testing.T) {
 	fake := &testutil.FakeExecutor{
 		RunFunc: func(_ context.Context, _ string, cmd string) (string, string, int, error) {
 			switch {
+			case strings.Contains(cmd, "mktemp -d /tmp/k3s-manifests.XXXXXX"):
+				return "/tmp/k3s-manifests.AbCd12\n", "", 0, nil
 			case strings.Contains(cmd, "cat /var/lib/rancher/k3s/server/node-token"):
 				return "K10test::server:token\n", "", 0, nil
 			case strings.Contains(cmd, "kubectl get nodes --no-headers"):
@@ -191,6 +196,8 @@ func TestKubernetesPhaseLabelsActualDRBDPrimary(t *testing.T) {
 	fake := &testutil.FakeExecutor{
 		RunFunc: func(_ context.Context, host, cmd string) (string, string, int, error) {
 			switch {
+			case strings.Contains(cmd, "mktemp -d /tmp/k3s-manifests.XXXXXX"):
+				return "/tmp/k3s-manifests.AbCd12\n", "", 0, nil
 			case strings.Contains(cmd, "drbdadm role cms_data"):
 				if host == "192.168.10.12" {
 					return "Primary/Secondary\n", "", 0, nil
@@ -211,10 +218,10 @@ func TestKubernetesPhaseLabelsActualDRBDPrimary(t *testing.T) {
 	if err := kubernetes.NewPhase(cfg, fake).Run(t.Context()); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
-	if !hasCommand(fake.Commands, "192.168.10.11", "kubectl label node master2 drbd-status=primary") {
+	if !hasCommand(fake.Commands, "192.168.10.11", "kubectl label node 'master2' drbd-status=primary") {
 		t.Error("the DRBD primary (master2) was not labeled")
 	}
-	if hasCommand(fake.Commands, "192.168.10.11", "kubectl label node master1 drbd-status=primary") {
+	if hasCommand(fake.Commands, "192.168.10.11", "kubectl label node 'master1' drbd-status=primary") {
 		t.Error("master1 was labeled primary even though DRBD reports master2 as Primary")
 	}
 }

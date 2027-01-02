@@ -97,7 +97,7 @@ func (p *Phase) setHostnames(ctx context.Context, nodes []config.NodeSpec) error
 			continue
 		}
 		tasks[node.IP] = func(c context.Context, pool ssh.Executor) error {
-			cmd := fmt.Sprintf("hostnamectl set-hostname %s", node.FQDN)
+			cmd := fmt.Sprintf("hostnamectl set-hostname %s", shell.Quote(node.FQDN))
 			_, _, code, err := pool.RunCommand(c, node.IP, cmd)
 			if err != nil || code != 0 {
 				return fmt.Errorf("failed to set hostname on %s (exit %d): %v", node.IP, code, err)

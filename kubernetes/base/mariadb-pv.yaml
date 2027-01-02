@@ -18,6 +18,9 @@ spec:
   accessModes:
     - ReadWriteOnce
   persistentVolumeReclaimPolicy: Retain
+  claimRef:
+    namespace: cms
+    name: mariadb-pvc
   hostPath:
     path: /mnt/data/mariadb
     # Never create an empty local data directory if storage provisioning failed.

@@ -154,14 +154,31 @@ func (p *Phase) validateConfig() error {
 	)
 }
 
+// k3sStartOrRestartScript installs/updates K3s and either starts an inactive
+// unit or restarts an active unit only when the binary or unit file changed.
+// Always uses --no-block so a Type=notify unit cannot hang the SSH session.
+func k3sStartOrRestartScript(service, unitFile, installBody string) string {
+	return fmt.Sprintf(`before_hash=$(sha256sum /usr/local/bin/k3s %[1]s 2>/dev/null || true)
+%[2]s
+systemctl daemon-reload
+after_hash=$(sha256sum /usr/local/bin/k3s %[1]s 2>/dev/null || true)
+if ! systemctl is-active --quiet %[3]s; then
+  systemctl start %[3]s --no-block
+elif [ "$before_hash" != "$after_hash" ]; then
+  systemctl restart %[3]s --no-block
+fi
+`, shell.Quote(unitFile), strings.TrimRight(installBody, "\n"), shell.Quote(service))
+}
+
 // bootstrapControlPlane initialises the first server, waits for its API, reads
 // the join token and puts it on every node that will join.
 func (p *Phase) bootstrapControlPlane(ctx context.Context, master1 config.NodeDetail) error {
 	logging.Info("Installing K3s on Master 1 (cluster-init)...")
-	// Start the server with --no-block too: the upstream unit is Type=notify
-	// with TimeoutStartSec=0, so a server that cannot start would otherwise
-	// hang systemctl forever. The API wait below is the bounded readiness gate.
-	initCmd := flannelInterfaceScript(master1.IP) + "\n" + k3sInstallCommand(fmt.Sprintf("server --cluster-init --secrets-encryption --etcd-expose-metrics %s --node-external-ip %s %s", k3sServerDisableArgs, master1.IP, flannelIfaceArg), "", true) + "systemctl daemon-reload\nsystemctl start k3s --no-block\n"
+	// Start/restart with --no-block: the upstream unit is Type=notify with
+	// TimeoutStartSec=0, so a server that cannot start would otherwise hang
+	// systemctl forever. The API wait below is the bounded readiness gate.
+	installBody := flannelInterfaceScript(master1.IP) + "\n" + k3sInstallCommand(fmt.Sprintf("server --cluster-init --secrets-encryption --etcd-expose-metrics %s --node-external-ip %s %s", k3sServerDisableArgs, master1.IP, flannelIfaceArg), "", true)
+	initCmd := k3sStartOrRestartScript("k3s", "/etc/systemd/system/k3s.service", installBody)
 	if err := runChecked(ctx, p.pool, master1.IP, initCmd, "install K3s on master1"); err != nil {
 		return err
 	}
@@ -221,24 +238,68 @@ func (p *Phase) refreshJoinToken(ctx context.Context, master1 config.NodeDetail)
 func (p *Phase) joinControlPlane(ctx context.Context, master1 config.NodeDetail) error {
 	const joinTokenPath = "/root/.k3s-join-token"
 	joiningServers := p.cfg.Nodes.Masters[1:]
-	serverJoinTasks := make(map[string]func(context.Context, ssh.Executor) error, len(joiningServers))
+	var activeServers, inactiveServers []config.NodeDetail
 	for _, m := range joiningServers {
 		if m.IP == "" {
 			continue
 		}
-		m := m
-		serverJoinTasks[m.IP] = func(ctx context.Context, pool ssh.Executor) error {
-			logging.Info("Installing K3s on %s (server join)...", m.Name)
-			joinCmd := flannelInterfaceScript(m.IP) + "\n" + k3sInstallCommand(fmt.Sprintf("server --server https://%s:6443 --token-file %s --secrets-encryption --etcd-expose-metrics %s --node-external-ip %s %s", master1.IP, joinTokenPath, k3sServerDisableArgs, m.IP, flannelIfaceArg), "", true) + "systemctl daemon-reload\nsystemctl start k3s --no-block\n"
-			return runChecked(ctx, pool, m.IP, joinCmd, "join K3s "+m.Name)
+		out, _, code, err := p.pool.RunCommand(ctx, m.IP, "[ -f /etc/systemd/system/k3s.service ] && systemctl is-active --quiet k3s && echo active || true")
+		if err == nil && code == 0 && strings.TrimSpace(out) == "active" {
+			activeServers = append(activeServers, m)
+		} else {
+			inactiveServers = append(inactiveServers, m)
 		}
 	}
-	for _, r := range p.pool.RunParallelFunc(ctx, serverJoinTasks) {
-		if r.Err != nil {
-			return r.Err
+
+	buildJoinCmd := func(m config.NodeDetail) string {
+		installBody := flannelInterfaceScript(m.IP) + "\n" + k3sInstallCommand(fmt.Sprintf("server --server https://%s:6443 --token-file %s --secrets-encryption --etcd-expose-metrics %s --node-external-ip %s %s", master1.IP, joinTokenPath, k3sServerDisableArgs, m.IP, flannelIfaceArg), "", true)
+		return k3sStartOrRestartScript("k3s", "/etc/systemd/system/k3s.service", installBody)
+	}
+
+	// Inactive servers are not yet serving etcd, so joining them in parallel
+	// keeps initial deploys fast.
+	if len(inactiveServers) > 0 {
+		serverJoinTasks := make(map[string]func(context.Context, ssh.Executor) error, len(inactiveServers))
+		for _, m := range inactiveServers {
+			m := m
+			serverJoinTasks[m.IP] = func(ctx context.Context, pool ssh.Executor) error {
+				logging.Info("Installing K3s on %s (server join)...", m.Name)
+				return runChecked(ctx, pool, m.IP, buildJoinCmd(m), "join K3s "+m.Name)
+			}
+		}
+		for _, r := range p.pool.RunParallelFunc(ctx, serverJoinTasks) {
+			if r.Err != nil {
+				return r.Err
+			}
+		}
+	}
+
+	// Already-active control-plane servers must be reconciled one at a time so
+	// restarting 2 of 3 servers simultaneously never drops embedded etcd quorum.
+	for _, m := range activeServers {
+		logging.Info("Reconciling active K3s server %s sequentially to preserve etcd quorum...", m.Name)
+		if err := runChecked(ctx, p.pool, m.IP, buildJoinCmd(m), "join K3s "+m.Name); err != nil {
+			return err
+		}
+		if err := p.waitForControlPlaneNodeReady(ctx, master1, m); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+func (p *Phase) waitForControlPlaneNodeReady(ctx context.Context, master1, target config.NodeDetail) error {
+	return retry.DoContext(ctx, retry.Config{MaxAttempts: 60, Interval: 2 * time.Second, MaxInterval: 10 * time.Second, Timeout: 3 * time.Minute}, func(attemptCtx context.Context) error {
+		out, errOut, code, err := p.pool.RunCommand(attemptCtx, master1.IP, "kubectl get nodes --no-headers")
+		if err != nil || code != 0 {
+			return fmt.Errorf("kubectl get nodes failed (exit %d): %v %s", code, err, strings.TrimSpace(errOut))
+		}
+		ready := readyNodeNames(out)
+		if !ready[target.Name] && !ready[target.FQDN] {
+			return fmt.Errorf("control-plane node %s not Ready after reconcile", target.Name)
+		}
+		return nil
+	})
 }
 
 // joinWorkers installs the k3s agent on every worker in parallel. The agent
@@ -255,7 +316,8 @@ func (p *Phase) joinWorkers(ctx context.Context, master1 config.NodeDetail) erro
 		}
 		w := w
 		workerTasks[w.IP] = func(ctx context.Context, pool ssh.Executor) error {
-			agentJoinCmd := flannelInterfaceScript(w.IP) + "\n" + k3sInstallCommand(flannelIfaceArg, installEnv, true) + "systemctl daemon-reload\nsystemctl start k3s-agent --no-block\n"
+			installBody := flannelInterfaceScript(w.IP) + "\n" + k3sInstallCommand(flannelIfaceArg, installEnv, true)
+			agentJoinCmd := k3sStartOrRestartScript("k3s-agent", "/etc/systemd/system/k3s-agent.service", installBody)
 			if err := runChecked(ctx, pool, w.IP, agentJoinCmd, "join K3s agent "+w.Name); err != nil {
 				return fmt.Errorf("failed to join k3s agent on %s: %w", w.IP, err)
 			}
@@ -382,17 +444,27 @@ func (p *Phase) labelPrimary(ctx context.Context, master1 config.NodeDetail) err
 	// configured masters) also removes a stale label from a node object that
 	// was dropped from config.yaml; otherwise the MariaDB affinity would match
 	// both a secondary and the primary.
-	cmd := fmt.Sprintf("kubectl label node %s drbd-status=primary --overwrite 2>/dev/null || kubectl label node %s drbd-status=primary --overwrite", primary.FQDN, primary.Name)
+	cmd := fmt.Sprintf("kubectl label node %s drbd-status=primary --overwrite 2>/dev/null || kubectl label node %s drbd-status=primary --overwrite",
+		shell.Quote(primary.FQDN), shell.Quote(primary.Name))
 	if err := runCheckedRetry(ctx, p.pool, master1.IP, cmd, "label the DRBD primary node"); err != nil {
 		return fmt.Errorf("could not label %s as drbd-status=primary (MariaDB and backup scheduling depend on it): %w", primary.Name, err)
 	}
 
-	keep := primary.Name
+	keep := shell.Quote(primary.Name)
 	if primary.FQDN != "" {
-		keep = primary.FQDN + "|" + primary.Name
+		keep = shell.Quote(primary.FQDN) + "|" + shell.Quote(primary.Name)
 	}
-	clearCmd := fmt.Sprintf(`for node in $(kubectl get nodes -l drbd-status=primary -o jsonpath='{.items[*].metadata.name}' | tr ' ' '\n'); do case "$node" in %s) ;; *) kubectl label node "$node" drbd-status- 2>/dev/null || true ;; esac; done`, keep)
-	_, _, _, _ = p.pool.RunCommand(ctx, master1.IP, clearCmd)
+	clearCmd := fmt.Sprintf(`set -euo pipefail
+nodes=$(kubectl get nodes -l drbd-status=primary -o jsonpath='{.items[*].metadata.name}')
+for node in $nodes; do
+  case "$node" in
+    %s) ;;
+    *) kubectl label node "$node" drbd-status- ;;
+  esac
+done`, keep)
+	if err := runCheckedRetry(ctx, p.pool, master1.IP, clearCmd, "clear stale drbd-status=primary labels"); err != nil {
+		return fmt.Errorf("could not clear stale drbd-status=primary labels: %w", err)
+	}
 	return nil
 }
 

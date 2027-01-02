@@ -7,6 +7,8 @@
 *nat
 :PREROUTING ACCEPT [0:0]
 :POSTROUTING ACCEPT [0:0]
+-F PREROUTING
+-F POSTROUTING
 
 # DNAT: Internet -> LB VIP (keepalived floating address, main-lb1/main-lb2)
 -A PREROUTING -i ${WAN_IF} -p tcp --dport 80 -j DNAT --to-destination ${LB_VIP}:80

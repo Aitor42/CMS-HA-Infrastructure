@@ -3,6 +3,7 @@ package initvms
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/Aitor42/CMS-HA-Infrastructure/internal/config"
 	"github.com/Aitor42/CMS-HA-Infrastructure/internal/hypervisor"
@@ -125,6 +126,14 @@ func cloudInterfaces(cfg *config.Config, node config.NodeDetail, nets []libvirt.
 			Name:   fmt.Sprintf("net%d", i),
 			MAC:    net.Mac,
 			Metric: 200,
+		}
+		if node.Name == cfg.Nodes.Router.Name && cfg.Nodes.Router.MACWAN != "" && strings.EqualFold(net.Mac, cfg.Nodes.Router.MACWAN) {
+			// The router's WAN uplink always uses DHCP with a lower route
+			// metric, even if libvirt fell back from "default" to "main".
+			iface.DHCP = true
+			iface.Metric = 100
+			ifaces = append(ifaces, iface)
+			continue
 		}
 		switch net.Network {
 		case "internal":

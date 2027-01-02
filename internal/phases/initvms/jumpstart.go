@@ -99,9 +99,10 @@ func (p *Phase) deployJumpstart(ctx context.Context) error {
 		return fmt.Errorf("generate admin password hash: %w", err)
 	}
 
-	// Determine WAN interface config (if libvirt default network exists). The
-	// two indentation levels match the autoinstall and cloud-init templates.
-	hasDefaultNet := p.lv.NetExists(ctx, "default")
+	// Determine WAN interface config (if libvirt default network exists and is
+	// active). The two indentation levels match the autoinstall and cloud-init
+	// templates.
+	hasDefaultNet := p.lv.NetExists(ctx, "default") && p.lv.NetIsActive(ctx, "default")
 	wanIfaceConfig := ""
 	wanIfaceConfigCloud := ""
 	if hasDefaultNet {

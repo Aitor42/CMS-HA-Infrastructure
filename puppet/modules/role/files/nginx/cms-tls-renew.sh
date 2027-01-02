@@ -25,9 +25,9 @@ fi
 CA_URL="${CMS_CA_URL:-https://ca.internal.local:8443}"
 ROOT_CA="${CMS_ROOT_CA:-/usr/local/share/ca-certificates/cms_root_ca.crt}"
 CA_NAME="${CMS_CA_NAME:-CMS Local CA}"
-# Ask the CA for a renewal once fewer than this remains; the CA enforces the
-# actual minimum against the provisioner's configured durations.
-RENEW_WITHIN="720h"
+# Ask the CA for a renewal once fewer than this remains; the PKI phase writes
+# CMS_RENEW_WITHIN sized to pki.cert_lifetime_hours / pki.cert_min_valid_days.
+RENEW_WITHIN="${CMS_RENEW_WITHIN:-720h}"
 # The e2e renewal drill sets RENEW_FORCE=1 to rotate the certificate on demand.
 # step refuses an --expires-in value above the certificate lifetime ("must be
 # within (lower than) the certificate validity period"), so forcing is the only
@@ -60,16 +60,17 @@ out="$(step ca renew "${RENEW_ARGS[@]}" \
   "$CERT" "$KEY" 2>&1)" && status=0 || status=$?
 echo "$out"
 
-# step exits 0 when the certificate is not due, so the "not renewed" check must
-# come first: otherwise the timer would log a renewal that never happened.
-if grep -qi "not renewed" <<< "$out"; then
-  log "certificate not due for renewal yet"
-  exit 0
-fi
-
 if [ "$status" -ne 0 ]; then
   log "renewal failed"
   exit "$status"
+fi
+
+# step exits 0 when the certificate is not due: detect that after checking
+# exit status so a non-zero error mentioning "not renewed" is never masked,
+# and before logging a reload that never happened.
+if grep -qi "not renewed" <<< "$out"; then
+  log "certificate not due for renewal yet"
+  exit 0
 fi
 
 log "certificate renewed and nginx reloaded"

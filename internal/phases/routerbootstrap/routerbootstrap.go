@@ -47,13 +47,15 @@ import (
 const (
 	// netplanPath is the overlay this phase installs on the router.
 	netplanPath = "/etc/netplan/99-cms-router.yaml"
+	// netplanBackupDir keeps whatever the installer wrote (0700 root-only),
+	// along with the staged overlay and netplan log so root never writes to
+	// predictable files in world-writable /tmp.
+	netplanBackupDir = "/root/cms-netplan-backup"
 	// netplanStaging is where the rendered file is uploaded before it is
 	// validated and moved into /etc/netplan.
-	netplanStaging = "/tmp/cms-router-netplan.yaml"
-	// netplanBackupDir keeps whatever the installer wrote, so a validation
-	// failure can be rolled back instead of leaving the router without a
-	// network configuration.
-	netplanBackupDir = "/root/cms-netplan-backup"
+	netplanStaging = "/root/cms-netplan-backup/cms-router-netplan.yaml"
+	// netplanLogPath captures netplan generate/apply output under root's backup dir.
+	netplanLogPath = "/root/cms-netplan-backup/netplan.log"
 	// probeURL is the artefact the Puppet phase downloads on every node, so a
 	// probe of it fails exactly when that phase would.
 	probeURL = "https://apt.puppet.com/puppet8-release-noble.deb"
@@ -162,6 +164,9 @@ func (p *Phase) ensureAddresses(ctx context.Context, router config.NodeDetail) e
 		"${MAIN_ADDR}", mainAddr,
 	).Replace(string(tmplContent))
 
+	if _, stderr, code, err := p.pool.RunCommand(ctx, router.IP, "install -d -m 0700 "+netplanBackupDir); err != nil || code != 0 {
+		return fmt.Errorf("failed to create router netplan backup directory (exit %d): %s %v", code, strings.TrimSpace(stderr), err)
+	}
 	if err := p.pool.CopyContent(ctx, router.IP, []byte(rendered), netplanStaging, 0600); err != nil {
 		return fmt.Errorf("failed to upload the router netplan: %w", err)
 	}
@@ -194,6 +199,14 @@ func (p *Phase) ensureAddresses(ctx context.Context, router config.NodeDetail) e
 		}
 	}
 
+	// Give the detached `sleep 1; netplan apply` a moment to start reconfiguring
+	// interfaces before probing SSH, so we do not hit a pre-apply session.
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(2 * time.Second):
+	}
+
 	if err := p.pool.WaitForSSH(ctx, router.IP, 2*time.Minute); err != nil {
 		return fmt.Errorf("router became unreachable after applying its netplan: %w", err)
 	}
@@ -201,9 +214,13 @@ func (p *Phase) ensureAddresses(ctx context.Context, router config.NodeDetail) e
 	// Verify that the addresses are really there: without them the main network
 	// has no gateway and every later phase fails. networkd applies the new
 	// configuration asynchronously, so poll instead of sampling once; on
-	// failure, put the installer's configuration back so the router is left in
-	// a working state.
+	// failure, capture diagnostics BEFORE restoring the installer's config so
+	// the error shows the broken state rather than the rolled-back state.
 	if err := p.waitForAddresses(ctx, router.IP, []string{intAddr, mainAddr}); err != nil {
+		netplanLog := p.readLog(ctx, router.IP, netplanLogPath)
+		netplanCfg := p.captureCommand(ctx, router.IP, "netplan get")
+		ipAddrs := p.captureCommand(ctx, router.IP, "ip -4 -o addr show")
+
 		rollback := netplanRestoreScript(netplanBackupDir, netplanPath)
 		if _, _, code, rerr := p.pool.RunCommand(ctx, router.IP, rollback); rerr != nil || code != 0 {
 			logging.Warn("could not restore the router's previous netplan (exit %d): %v", code, rerr)
@@ -211,10 +228,7 @@ func (p *Phase) ensureAddresses(ctx context.Context, router config.NodeDetail) e
 			logging.Warn("Restored the router's previous netplan configuration.")
 		}
 		return fmt.Errorf("%w\n--- netplan log ---\n%s--- netplan configuration ---\n%s--- addresses ---\n%s",
-			err,
-			p.readLog(ctx, router.IP, "/tmp/cms-netplan.log"),
-			p.captureCommand(ctx, router.IP, "netplan get"),
-			p.captureCommand(ctx, router.IP, "ip -4 -o addr show"),
+			err, netplanLog, netplanCfg, ipAddrs,
 		)
 	}
 	logging.Success("Router addressing: %s (internal) and %s (main), WAN %s on DHCP", intAddr, mainAddr, wanName)
@@ -235,7 +249,9 @@ export PATH="$PATH:/usr/sbin:/sbin"
 DIR=/etc/netplan
 BACKUP=%[2]s
 TARGET=%[3]s
-mkdir -p "$DIR" "$BACKUP"
+LOG="$BACKUP/netplan.log"
+mkdir -p "$DIR"
+install -d -m 0700 "$BACKUP"
 if [ ! -f "$BACKUP/.cms-backup-complete" ]; then
     cp -a "$DIR"/. "$BACKUP"/ 2>/dev/null || true
     touch "$BACKUP/.cms-backup-complete"
@@ -247,15 +263,15 @@ install -m 600 -o root -g root %[1]s "$TARGET"
 RETIRED=$(find "$DIR" -maxdepth 1 -name '*.yaml' ! -name '99-cms-router.yaml' -printf '%%f ')
 find "$DIR" -maxdepth 1 -name '*.yaml' ! -name '99-cms-router.yaml' -delete
 echo "CMS_NETPLAN_RETIRED: ${RETIRED:-none} (copies kept in $BACKUP)"
-if ! netplan generate >/tmp/cms-netplan.log 2>&1; then
-    rm -f "$TARGET"
-    cp -a "$BACKUP"/. "$DIR"/ 2>/dev/null || true
+if ! netplan generate >"$LOG" 2>&1; then
+    rm -f "$TARGET" /etc/cloud/cloud.cfg.d/99-cms-disable-network.cfg
+    find "$BACKUP" -maxdepth 1 -name '*.yaml' ! -name 'cms-router-netplan.yaml' -exec cp -a {} "$DIR"/ \; 2>/dev/null || true
     netplan apply >/dev/null 2>&1 || true
     echo "netplan generate rejected the router overlay:" >&2
-    tail -20 /tmp/cms-netplan.log >&2
+    tail -20 "$LOG" >&2
     exit 1
 fi
-nohup netplan apply >>/tmp/cms-netplan.log 2>&1 &
+nohup sh -c 'sleep 1; netplan apply >>"$1" 2>&1' _ "$LOG" </dev/null >/dev/null 2>&1 &
 echo CMS_NETPLAN_APPLY_STARTED
 `, staging, backupDir, target)
 }
@@ -265,8 +281,8 @@ echo CMS_NETPLAN_APPLY_STARTED
 func netplanRestoreScript(backupDir, target string) string {
 	return fmt.Sprintf(`set -u
 export PATH="$PATH:/usr/sbin:/sbin"
-rm -f %[2]s
-cp -a %[1]s/. /etc/netplan/ 2>/dev/null || true
+rm -f %[2]s /etc/cloud/cloud.cfg.d/99-cms-disable-network.cfg
+find %[1]s -maxdepth 1 -name '*.yaml' ! -name 'cms-router-netplan.yaml' -exec cp -a {} /etc/netplan/ \; 2>/dev/null || true
 netplan apply >/dev/null 2>&1 || true
 echo CMS_NETPLAN_RESTORED`, backupDir, target)
 }
@@ -397,7 +413,7 @@ func (p *Phase) diagnostics(ctx context.Context, routerIP, host string) string {
 		{"ip_forward", "sysctl -n net.ipv4.ip_forward"},
 		{"ufw status", "ufw status verbose 2>&1 | head -20"},
 		{"nat table", "iptables -t nat -S POSTROUTING 2>&1 | head -10"},
-		{"netplan", "cat /tmp/cms-netplan.log 2>/dev/null | tail -10"},
+		{"netplan", "cat " + netplanLogPath + " 2>/dev/null | tail -10"},
 	}
 	for _, c := range cmds {
 		out, errOut, _, err := p.pool.RunCommand(ctx, routerIP, c.cmd)
@@ -471,7 +487,7 @@ func (p *Phase) ifaceByMAC(ctx context.Context, host, mac string) (string, error
 	if !config.ValidMAC(mac) {
 		return "", fmt.Errorf("invalid MAC address %q", mac)
 	}
-	cmd := fmt.Sprintf("ip -o link | awk '/%s/ {print $2}' | sed 's/://'", mac)
+	cmd := fmt.Sprintf("ip -o link | awk 'tolower($0) ~ /%s/ {print $2}' | sed 's/://'", strings.ToLower(mac))
 	out, _, _, err := p.pool.RunCommand(ctx, host, cmd)
 	if err != nil {
 		return "", fmt.Errorf("lookup of %s failed: %w", mac, err)
@@ -494,17 +510,31 @@ func (p *Phase) ifaceByMAC(ctx context.Context, host, mac string) (string, error
 
 // routerGatewayAddresses returns the internal and main addresses the router
 // must own. Both come from the network definitions because the clients' DHCP
-// gateway and default routes point there, not at nodes.router.ip.
+// gateway and default routes point there, not at nodes.router.ip. When a
+// gateway is omitted, the first usable address of the CIDR is used — matching
+// init-vms and Cobbler.
 func routerGatewayAddresses(cfg *config.Config) (string, string, error) {
-	intAddr := withPrefix(cfg.Network.Internal.Gateway, cfg.Network.Internal.CIDR, "24")
-	if intAddr == "" {
-		return "", "", fmt.Errorf("cannot determine the router's internal address (network.internal.gateway)")
+	intAddr, err := resolveGatewayCIDR(cfg.Network.Internal.Gateway, cfg.Network.Internal.CIDR)
+	if err != nil {
+		return "", "", fmt.Errorf("cannot determine the router's internal address (network.internal.gateway): %w", err)
 	}
-	mainAddr := withPrefix(cfg.Network.Main.Gateway, cfg.Network.Main.CIDR, "24")
-	if mainAddr == "" {
-		return "", "", fmt.Errorf("cannot determine the router's main-network address (network.main.gateway)")
+	mainAddr, err := resolveGatewayCIDR(cfg.Network.Main.Gateway, cfg.Network.Main.CIDR)
+	if err != nil {
+		return "", "", fmt.Errorf("cannot determine the router's main-network address (network.main.gateway): %w", err)
 	}
 	return intAddr, mainAddr, nil
+}
+
+func resolveGatewayCIDR(gateway, cidr string) (string, error) {
+	gateway = strings.TrimSpace(gateway)
+	if gateway != "" {
+		return withPrefix(gateway, cidr, "24"), nil
+	}
+	first, _, prefix, err := config.UsableHostRange(cidr)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%s/%d", first, prefix), nil
 }
 
 // withPrefix turns a bare IPv4 address into an address/prefix pair, taking the

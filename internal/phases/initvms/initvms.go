@@ -288,6 +288,17 @@ func (p *Phase) setupNetworks(ctx context.Context) error {
 		}
 	}
 
+	// Ensure the libvirt "default" WAN network is active if defined: VMs that
+	// attach to "default" (router, jumpstart) fail virt-install when the
+	// network exists but is inactive.
+	if defaultExists, err := p.lv.NetExistsChecked(ctx, "default"); err == nil && defaultExists && !p.lv.NetIsActive(ctx, "default") {
+		if err := p.lv.NetStart(ctx, "default"); err != nil {
+			logging.Warn("Could not start inactive libvirt 'default' network: %v", err)
+		} else {
+			logging.Success("Network %q started", "default")
+		}
+	}
+
 	return nil
 }
 
@@ -350,7 +361,7 @@ func configureHostBridge(ctx context.Context, bridge, targetCIDR, routerCIDR str
 	}
 
 	output := string(out)
-	if strings.Contains(output, targetCIDR) {
+	if outputHasCIDR(output, targetCIDR) {
 		logging.Info("Bridge %s already has IP %s", bridge, targetCIDR)
 		return nil
 	}
@@ -372,7 +383,7 @@ func configureHostBridge(ctx context.Context, bridge, targetCIDR, routerCIDR str
 	}
 
 	// Remove conflicting router IP (.1) if accidentally bound to host bridge
-	if routerCIDR != "" && strings.Contains(output, routerCIDR) {
+	if routerCIDR != "" && outputHasCIDR(output, routerCIDR) {
 		_ = runNetCmd("addr", "del", routerCIDR, "dev", bridge)
 	}
 
@@ -385,6 +396,24 @@ func configureHostBridge(ctx context.Context, bridge, targetCIDR, routerCIDR str
 
 	logging.Success("Bridge %s configured with IP %s", bridge, targetCIDR)
 	return nil
+}
+
+// outputHasCIDR reports whether `ip -o -4 addr show` output has an exact inet
+// address/prefix token matching wantCIDR (avoiding substring matches such as
+// 192.168.10.2/24 matching 192.168.10.25/24).
+func outputHasCIDR(output, wantCIDR string) bool {
+	if wantCIDR == "" {
+		return false
+	}
+	for _, line := range strings.Split(output, "\n") {
+		fields := strings.Fields(line)
+		for i, f := range fields {
+			if f == "inet" && i+1 < len(fields) && fields[i+1] == wantCIDR {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // autoinstallData holds data for the cloud-init user-data template.

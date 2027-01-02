@@ -82,6 +82,10 @@ func TestNginxPhaseChecksTheRealExportMountVIPAndHTTPS(t *testing.T) {
 			!hasCommand(fake.Commands, host, "192.168.10.15:/srv/nfs/wp-uploads") {
 			t.Errorf("%s mount check does not assert the NFS source", host)
 		}
+		if !hasCommand(fake.Commands, host, `mktemp "$1/.cms-ha-www-data-$2.XXXXXX"`) ||
+			!hasCommand(fake.Commands, host, `mktemp "$1/.cms-ha-root-$2.XXXXXX"`) {
+			t.Errorf("%s upload write check does not use mktemp", host)
+		}
 	}
 }
 

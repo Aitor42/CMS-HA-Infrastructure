@@ -20,3 +20,9 @@ func TestDryRunRejectedForNonDeployCommands(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 }
+
+func TestBackupDBPodSelectorTargetsDatabaseRole(t *testing.T) {
+	if mariadbPodSelector != "app=mariadb,role=database" {
+		t.Fatalf("mariadbPodSelector = %q, want app=mariadb,role=database so backup/restore drill pods are excluded", mariadbPodSelector)
+	}
+}

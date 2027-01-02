@@ -82,6 +82,14 @@ func TestRegistrationScriptRejectsNodesWithoutMACOrFQDN(t *testing.T) {
 			t.Fatalf("registrationScript() = %v, want the missing FQDN error", err)
 		}
 	})
+	t.Run("missing IP", func(t *testing.T) {
+		cfg := registerConfig()
+		cfg.Nodes.Masters[0].IP = ""
+		p := &Phase{cfg: cfg}
+		if _, err := p.registrationScript(); err == nil || !strings.Contains(err.Error(), "IP address") {
+			t.Fatalf("registrationScript() = %v, want the missing IP error", err)
+		}
+	})
 }
 
 func TestRegistrationScriptClassifiesNodesBySubnetForNonSlash24Main(t *testing.T) {

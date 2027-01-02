@@ -113,6 +113,16 @@ func TestConfig_BackupDefaultsAndValidation(t *testing.T) {
 		}
 	})
 
+	t.Run("validation rejects an unsafe s3_region", func(t *testing.T) {
+		cfg := base()
+		cfg.Backup.Engine = "garage"
+		cfg.Backup.S3Region = "garage\"\n[admin]\nadmin_token=\"evil"
+		err := cfg.Validate()
+		if err == nil || !strings.Contains(err.Error(), "backup.s3_region") {
+			t.Fatalf("expected the backup.s3_region error, got: %v", err)
+		}
+	})
+
 	t.Run("valid configuration passes", func(t *testing.T) {
 		cfg := base()
 		cfg.Backup.Engine = "garage"
@@ -144,6 +154,10 @@ func TestBackupManifests(t *testing.T) {
 			"backup-secret",
 			"rclone/rclone:",
 			"@sha256:",
+			"activeDeadlineSeconds:",
+			"resources:",
+			"TMP_BACKUP=",
+			"mktemp /host-metrics/.cms_backup.prom.XXXXXX",
 			"cms_backup_last_success_timestamp_seconds",
 			// The root password must travel through the environment, not the
 			// process list.
@@ -167,7 +181,14 @@ func TestBackupManifests(t *testing.T) {
 			"backup-config",
 			"backup-secret",
 			"rclone/rclone:",
+			"backoffLimit: 2",
+			"activeDeadlineSeconds:",
+			"resources:",
 			"mariadb-install-db",
+			"--datadir=/staging/mysqldata",
+			"--innodb-buffer-pool-size=64M",
+			"--innodb-use-native-aio=0",
+			"mktemp /host-metrics/.cms_backup_restore.prom.XXXXXX",
 			// The pod runs as root, so mariadbd needs the explicit opt-in;
 			// without it the drill aborts before restoring anything.
 			"--user=root",

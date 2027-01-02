@@ -349,7 +349,69 @@ func TestLabelPrimaryClearsEveryStaleLabel(t *testing.T) {
 	if !strings.Contains(joined.String(), "kubectl get nodes -l drbd-status=primary") {
 		t.Errorf("labelPrimary did not select stale primaries by label:\n%s", joined.String())
 	}
-	if !strings.Contains(joined.String(), `case "$node" in m1.internal.local|m1)`) {
-		t.Errorf("labelPrimary did not keep the current primary:\n%s", joined.String())
+	if !strings.Contains(joined.String(), "'m1.internal.local'|'m1')") {
+		t.Errorf("labelPrimary did not keep the quoted current primary:\n%s", joined.String())
+	}
+}
+
+func TestJoinControlPlaneReconcilesActiveServersSequentially(t *testing.T) {
+	cfg := &config.Config{Nodes: config.NodesConfig{
+		Masters: []config.NodeDetail{
+			{Name: "m1", IP: "10.10.0.11"},
+			{Name: "m2", IP: "10.10.0.12"},
+			{Name: "m3", IP: "10.10.0.16"},
+		},
+	}}
+	var order []string
+	fake := &testutil.FakeExecutor{
+		RunFunc: func(_ context.Context, host, cmd string) (string, string, int, error) {
+			switch {
+			case strings.Contains(cmd, "systemctl is-active --quiet k3s && echo active"):
+				return "active\n", "", 0, nil
+			case strings.Contains(cmd, "INSTALL_K3S_SKIP_DOWNLOAD=true"):
+				order = append(order, "reconcile:"+host)
+				return "", "", 0, nil
+			case cmd == "kubectl get nodes --no-headers":
+				order = append(order, "ready-check")
+				return "m1 Ready control-plane,etcd\nm2 Ready control-plane,etcd\nm3 Ready control-plane,etcd\n", "", 0, nil
+			default:
+				return "", "", 0, nil
+			}
+		},
+	}
+	p := &Phase{cfg: cfg, pool: fake}
+	if err := p.joinControlPlane(context.Background(), cfg.Nodes.Masters[0]); err != nil {
+		t.Fatalf("joinControlPlane: %v", err)
+	}
+	want := []string{"reconcile:10.10.0.12", "ready-check", "reconcile:10.10.0.16", "ready-check"}
+	if strings.Join(order, ",") != strings.Join(want, ",") {
+		t.Fatalf("active control-plane reconcile order = %v, want %v", order, want)
+	}
+}
+
+func TestLabelPrimaryFailsWhenClearingStaleLabelFails(t *testing.T) {
+	cfg := &config.Config{}
+	cfg.Nodes.Masters = []config.NodeDetail{
+		{Name: "m1", IP: "192.168.10.11", FQDN: "m1.internal.local", DRBDDiskGB: 3},
+		{Name: "m2", IP: "192.168.10.12", FQDN: "m2.internal.local", DRBDDiskGB: 3},
+	}
+	fake := &testutil.FakeExecutor{
+		RunFunc: func(_ context.Context, host, cmd string) (string, string, int, error) {
+			switch {
+			case strings.Contains(cmd, "drbdadm role cms_data"):
+				if host == "192.168.10.11" {
+					return "Primary/Secondary\n", "", 0, nil
+				}
+				return "Secondary/Primary\n", "", 0, nil
+			case strings.Contains(cmd, "drbd-status-"):
+				return "", "forbidden", 1, nil
+			default:
+				return "", "", 0, nil
+			}
+		},
+	}
+	p := &Phase{cfg: cfg, pool: fake}
+	if err := p.labelPrimary(context.Background(), cfg.Nodes.Masters[0]); err == nil || !strings.Contains(err.Error(), "stale drbd-status=primary") {
+		t.Fatalf("labelPrimary() = %v, want error when clearing stale label fails", err)
 	}
 }

@@ -113,15 +113,17 @@ class role::jumpstart {
 
   # Internal CA (step-ca) — the load balancers (main network) renew their TLS
   # certificates against it. Restricted to the two lab subnets; never public.
+  $pki_ca_port = lookup('cms_ha::pki_ca_port', Integer, 'first', 8443)
+
   exec { 'ufw-allow-step-ca-internal':
-    command => "/usr/sbin/ufw allow from ${internal_cidr} to any port 8443 proto tcp comment \"step-ca internal\"",
-    unless  => "/usr/sbin/ufw status | /usr/bin/grep -q \"8443/tcp.*${internal_cidr}\"",
+    command => "/usr/sbin/ufw allow from ${internal_cidr} to any port ${pki_ca_port} proto tcp comment \"step-ca internal\"",
+    unless  => "/usr/sbin/ufw status | /usr/bin/grep -q \"${pki_ca_port}/tcp.*${internal_cidr}\"",
     require => Exec['ufw-enable'],
   }
 
   exec { 'ufw-allow-step-ca-main':
-    command => "/usr/sbin/ufw allow from ${main_cidr} to any port 8443 proto tcp comment \"step-ca main\"",
-    unless  => "/usr/sbin/ufw status | /usr/bin/grep -q \"8443/tcp.*${main_cidr}\"",
+    command => "/usr/sbin/ufw allow from ${main_cidr} to any port ${pki_ca_port} proto tcp comment \"step-ca main\"",
+    unless  => "/usr/sbin/ufw status | /usr/bin/grep -q \"${pki_ca_port}/tcp.*${main_cidr}\"",
     require => Exec['ufw-enable'],
   }
 }

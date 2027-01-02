@@ -92,7 +92,7 @@ func WANIface(ctx context.Context, pool ssh.Executor, routerIP, wanMAC string) (
 		if !config.ValidMAC(wanMAC) {
 			return "", fmt.Errorf("config declares an invalid WAN MAC address for the router: %q", wanMAC)
 		}
-		cmd := fmt.Sprintf("ip -o link | awk '/%s/ {print $2}' | sed 's/://'", wanMAC)
+		cmd := fmt.Sprintf("ip -o link | awk 'tolower($0) ~ /%s/ {print $2}' | sed 's/://'", strings.ToLower(wanMAC))
 		if out, _, _, err := pool.RunCommand(ctx, routerIP, cmd); err == nil {
 			if name := strings.TrimSpace(out); name != "" {
 				if strings.ContainsAny(name, " \t\r\n") {

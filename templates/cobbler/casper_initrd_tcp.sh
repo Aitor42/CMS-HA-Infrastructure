@@ -63,7 +63,8 @@ else
 fi
 
 WORK_DIR="$(mktemp -d)"
-trap 'rm -rf "$WORK_DIR"' EXIT
+PATCHED_TMP=""
+trap 'rm -rf "$WORK_DIR" ${PATCHED_TMP:+"$PATCHED_TMP"}' EXIT
 cp "$INITRD" "$WORK_DIR/orig.initrd"
 
 # ── 2. Extract the shipped /scripts/casper ────────────────────────────
@@ -145,11 +146,11 @@ def extract_target(buf, tag, tail_start):
         pos = end
         while pos < len(buf) and buf[pos:pos + 1] == b"\x00":
             pos += 1
-        if pos == end:
-            # no NUL padding in between: a new header may start exactly at
-            # `end`; break only when that is not the case
-            if not valid_header(buf, pos):
-                break
+        # Stop as soon as the byte after optional NUL padding is no longer a
+        # newc cpio header (e.g. start of the trailing zstd segment), so
+        # tail_start stays pinned right at the compressed payload.
+        if not valid_header(buf, pos):
+            break
     tail_start[0] = pos
     return out.get(tag)
 
@@ -203,8 +204,14 @@ grep -q "ro,tcp" "$WORK_DIR/seg/scripts/casper" || {
 
 # ── 4. Append the override segment and mark ────────────────────────────
 ( cd "$WORK_DIR/seg" && find scripts | cpio -o -H newc --quiet ) > "$WORK_DIR/extra.cpio"
-cp "$INITRD" "$CASPER_DIR/initrd.no-tcp.orig"
-cat "$WORK_DIR/extra.cpio" >> "$INITRD"
+if [ ! -f "$CASPER_DIR/initrd.no-tcp.orig" ]; then
+    cp "$INITRD" "$CASPER_DIR/initrd.no-tcp.orig"
+fi
+PATCHED_TMP="$(mktemp "$CASPER_DIR/.initrd.patched.XXXXXX")"
+cat "$INITRD" "$WORK_DIR/extra.cpio" > "$PATCHED_TMP"
+chmod 0644 "$PATCHED_TMP"
+mv -f "$PATCHED_TMP" "$INITRD"
+PATCHED_TMP=""
 touch "$MARKER"
 echo "  [OK] casper initrd pushes NFS over TCP (ro,tcp);"
 echo "       original at $CASPER_DIR/initrd.no-tcp.orig"

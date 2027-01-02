@@ -26,6 +26,7 @@ spec:
   jobTemplate:
     spec:
       backoffLimit: 2
+      activeDeadlineSeconds: 1800
       template:
         metadata:
           labels:
@@ -55,6 +56,13 @@ spec:
             - name: mysqldump
               image: mariadb:10.11@sha256:d769e37960821dfdcf096954f6e7ac89f747e116c1bba98e48edd265dfc7deae
               imagePullPolicy: IfNotPresent
+              resources:
+                requests:
+                  memory: "64Mi"
+                  cpu: "50m"
+                limits:
+                  memory: "256Mi"
+                  cpu: "500m"
               env:
                 - name: MYSQL_ROOT_PASSWORD
                   valueFrom:
@@ -71,6 +79,8 @@ spec:
                   set -euo pipefail
                   TIMESTAMP=$(date +%Y%m%d-%H%M%S)
                   BACKUP_FILE="/backups/wordpress-${TIMESTAMP}.sql.gz"
+                  TMP_BACKUP="${BACKUP_FILE}.tmp.$$"
+                  trap 'rm -f "${TMP_BACKUP}"' EXIT
 
                   echo "[$(date)] Starting MariaDB backup..."
 
@@ -93,14 +103,16 @@ spec:
                     --routines \
                     --triggers \
                     --databases wordpress \
-                    | gzip > "${BACKUP_FILE}"
+                    | gzip > "${TMP_BACKUP}"
 
-                  BACKUP_SIZE=$(stat -c%s "${BACKUP_FILE}" 2>/dev/null || echo 0)
+                  BACKUP_SIZE=$(stat -c%s "${TMP_BACKUP}" 2>/dev/null || echo 0)
                   if [ "${BACKUP_SIZE}" -lt 100 ]; then
                     echo "[ERROR] Backup file is suspiciously small (${BACKUP_SIZE} bytes)"
-                    rm -f "${BACKUP_FILE}"
                     exit 1
                   fi
+
+                  mv -f "${TMP_BACKUP}" "${BACKUP_FILE}"
+                  trap - EXIT
 
                   # Hand the object name to the upload container.
                   echo "${BACKUP_FILE}" > /backups/newest.txt
@@ -118,6 +130,13 @@ spec:
             - name: upload
               image: rclone/rclone:1.76.0@sha256:7cbeec24a44f206067597c0368be4de90ae19a64d5113c7d1938bd737a81e466
               imagePullPolicy: IfNotPresent
+              resources:
+                requests:
+                  memory: "32Mi"
+                  cpu: "50m"
+                limits:
+                  memory: "128Mi"
+                  cpu: "250m"
               securityContext:
                 runAsUser: 0
                 runAsGroup: 0
@@ -149,14 +168,18 @@ spec:
 
                   echo "[$(date)] Offsite upload OK: ${OBJ}"
 
-                  # Publish the success metric (node-exporter textfile collector).
+                  # Publish the success metric atomically (node-exporter textfile collector).
                   NOW=$(date +%s)
-                  cat > /host-metrics/cms_backup.prom <<EOF
+                  TMP_METRIC=$(mktemp /host-metrics/.cms_backup.prom.XXXXXX)
+                  trap 'rm -f "${TMP_METRIC}"' EXIT
+                  cat > "${TMP_METRIC}" <<EOF
                   # HELP cms_backup_last_success_timestamp_seconds Unix time of the last successful offsite backup.
                   # TYPE cms_backup_last_success_timestamp_seconds gauge
                   cms_backup_last_success_timestamp_seconds ${NOW}
                   EOF
-                  chmod 0644 /host-metrics/cms_backup.prom
+                  chmod 0644 "${TMP_METRIC}"
+                  mv -f "${TMP_METRIC}" /host-metrics/cms_backup.prom
+                  trap - EXIT
               volumeMounts:
                 - name: backup-storage
                   mountPath: /backups

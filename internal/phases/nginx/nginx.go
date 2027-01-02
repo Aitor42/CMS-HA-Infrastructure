@@ -148,10 +148,14 @@ func (p *Phase) Run(ctx context.Context) error {
 	}
 
 	logging.Info("Verifying NFS uploads are writable by Apache and root...")
+	// Use mktemp (O_CREAT|O_EXCL, no symlink following) with per-host prefix
+	// passed via positional args so parallel frontends never race on NFS and
+	// root never follows symlinks planted by www-data in the non-sticky mount.
 	uploadWriteCheck := withDiagnostics(fmt.Sprintf(
-		"sudo -u www-data bash -c 'touch %s/.cms-ha-www-data-test && rm -f %s/.cms-ha-www-data-test' && "+
-			"sudo -H bash -c 'touch %s/.cms-ha-root-test && rm -f %s/.cms-ha-root-test'",
-		uploadsMount, uploadsMount, uploadsMount, uploadsMount))
+		`h=$(hostname -s 2>/dev/null || echo host); `+
+			`sudo -u www-data bash -c 'f=$(mktemp "$1/.cms-ha-www-data-$2.XXXXXX"); trap '\''rm -f -- "$f"'\'' EXIT; rm -f -- "$f"' _ %[1]s "$h" && `+
+			`sudo -H bash -c 'f=$(mktemp "$1/.cms-ha-root-$2.XXXXXX"); trap '\''rm -f -- "$f"'\'' EXIT; rm -f -- "$f"' _ %[1]s "$h"`,
+		shell.Quote(uploadsMount)))
 	resUpload := p.pool.RunParallel(ctx, cmsIPs, uploadWriteCheck)
 	for _, r := range resUpload {
 		if r.Err != nil || r.ExitCode != 0 {
@@ -198,20 +202,29 @@ func (p *Phase) verifyVIPOwnership(ctx context.Context, lbIPs []string) error {
 	cmd := withDiagnostics("ip -4 -o addr show")
 
 	var holders []string
+	var unreachable []string
 	err := retry.PollContext(ctx, vipOwnershipRetry, func(ctx context.Context) (bool, error) {
 		holders = holders[:0]
+		unreachable = unreachable[:0]
 		res := p.pool.RunParallel(ctx, lbIPs, cmd)
 		for _, r := range res {
 			if r.Err != nil || r.ExitCode != 0 {
+				unreachable = append(unreachable, r.Host)
 				continue
 			}
 			if outputHasIPv4(r.Output, vip) {
 				holders = append(holders, r.Host)
 			}
 		}
-		return len(holders) == 1, nil
+		// Require every configured LB to answer before declaring success: an
+		// unreachable peer could also be holding the VIP (VRRP split-brain).
+		return len(unreachable) == 0 && len(holders) == 1, nil
 	})
 	if err != nil {
+		if len(unreachable) > 0 {
+			return fmt.Errorf("keepalived VIP %s must be held by exactly one load balancer, unreachable LBs: %v, holders: %v: %w",
+				vip, unreachable, holders, err)
+		}
 		return fmt.Errorf("keepalived VIP %s must be held by exactly one load balancer, holders: %v: %w",
 			vip, holders, err)
 	}

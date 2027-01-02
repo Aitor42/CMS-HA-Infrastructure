@@ -18,8 +18,8 @@ import (
 	"github.com/Aitor42/CMS-HA-Infrastructure/internal/phases"
 	"github.com/Aitor42/CMS-HA-Infrastructure/internal/phases/catalog"
 	"github.com/Aitor42/CMS-HA-Infrastructure/internal/retry"
+	"github.com/Aitor42/CMS-HA-Infrastructure/internal/shell"
 	"github.com/Aitor42/CMS-HA-Infrastructure/internal/ssh"
-	"github.com/pkg/sftp"
 )
 
 const (
@@ -31,6 +31,9 @@ const (
 	// from. It is what makes the mirror rebuild idempotent: the stamp and the
 	// casper patch marker both have to match to skip the 52.8s rsync + md5sum.
 	cobblerMirrorStamp = "/var/lib/cobbler/isos/.cms-mirror-stamp"
+	// cobblerTemplateDir stages rendered templates inside root's private home
+	// directory instead of world-writable /tmp.
+	cobblerTemplateDir = "/root/.cms-cobbler-tpl"
 )
 
 // ProfileName and MirrorPath are exported so 02-register-nodes uses the same
@@ -152,8 +155,8 @@ func (p *Phase) cobblerTemplateReplacer() (*strings.Replacer, error) {
 	data := cobblerTemplateData{
 		JumpstartIP:          p.cfg.Nodes.Jumpstart.IP,
 		JumpstartIPMain:      p.cfg.Nodes.Jumpstart.IPMain,
-		JumpstartMACInternal: p.cfg.Nodes.Jumpstart.MACInternal,
-		JumpstartMACMain:     p.cfg.Nodes.Jumpstart.MACMain,
+		JumpstartMACInternal: strings.ToLower(p.cfg.Nodes.Jumpstart.MACInternal),
+		JumpstartMACMain:     strings.ToLower(p.cfg.Nodes.Jumpstart.MACMain),
 		DeployUser:           p.cfg.SSHUser(),
 		Internal:             internal,
 		Main:                 main,
@@ -185,45 +188,41 @@ func (p *Phase) cobblerTemplateReplacer() (*strings.Replacer, error) {
 // Cobbler host. It is data, not logic: runCobblerInstallSteps logs each
 // step and stops at the first failure.
 var cobblerInstallSteps = []string{
-	`add-apt-repository -y universe 2>/dev/null || true && apt-get update -qq`,
+	`add-apt-repository -y universe 2>/dev/null || true
+apt-get -o DPkg::Lock::Timeout=120 update -qq`,
 
 	`COBBLER_REPO_24="https://download.opensuse.org/repositories/systemsmanagement:/cobbler:/release33/xUbuntu_24.04"
-COBBLER_REPO_22="https://download.opensuse.org/repositories/systemsmanagement:/cobbler:/release33/xUbuntu_22.04"
 if ! grep -q "systemsmanagement.*cobbler" /etc/apt/sources.list /etc/apt/sources.list.d/* 2>/dev/null; then
-    curl -fsSL "${COBBLER_REPO_24}/Release.key" 2>/dev/null | gpg --dearmor --yes -o /etc/apt/trusted.gpg.d/cobbler.gpg 2>/dev/null || true
-    if curl -sf --max-time 15 "${COBBLER_REPO_24}/Release" >/dev/null 2>&1; then
-        echo "deb [signed-by=/etc/apt/trusted.gpg.d/cobbler.gpg] ${COBBLER_REPO_24}/ /" > /etc/apt/sources.list.d/cobbler.list
-        apt-get update -qq 2>/dev/null || true
-    fi
-    if ! apt-cache show cobbler >/dev/null 2>&1; then
-        echo "deb [trusted=yes] ${COBBLER_REPO_22}/ /" > /etc/apt/sources.list.d/cobbler.list
-        apt-get update -qq 2>/dev/null || true
-    fi
-fi`,
+    curl -fsSL --connect-timeout 15 --max-time 60 --retry 3 --retry-delay 2 "${COBBLER_REPO_24}/Release.key" | gpg --dearmor --yes -o /etc/apt/trusted.gpg.d/cobbler.gpg
+    curl -fsSL --connect-timeout 15 --max-time 30 "${COBBLER_REPO_24}/Release" >/dev/null
+    echo "deb [signed-by=/etc/apt/trusted.gpg.d/cobbler.gpg] ${COBBLER_REPO_24}/ /" > /etc/apt/sources.list.d/cobbler.list
+    apt-get -o DPkg::Lock::Timeout=120 update -qq
+fi
+apt-cache show cobbler >/dev/null`,
 
-	`DEBIAN_FRONTEND=noninteractive apt-get install -y cobbler apache2 isc-dhcp-server tftpd-hpa nfs-kernel-server libapache2-mod-wsgi-py3 python3-yaml bind9 bind9utils pxelinux ipxe shim-signed grub-efi-amd64-signed syslinux-common curl wget rsync || {
-    DEBIAN_FRONTEND=noninteractive apt-get install -y --fix-broken cobbler apache2 isc-dhcp-server tftpd-hpa nfs-kernel-server libapache2-mod-wsgi-py3 python3-yaml bind9 bind9utils pxelinux ipxe syslinux-common curl wget rsync
+	`DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 install -y cobbler apache2 isc-dhcp-server tftpd-hpa nfs-kernel-server libapache2-mod-wsgi-py3 python3-yaml bind9 bind9utils pxelinux ipxe shim-signed grub-efi-amd64-signed syslinux-common curl wget rsync || {
+    DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 install -y --fix-broken cobbler apache2 isc-dhcp-server tftpd-hpa nfs-kernel-server libapache2-mod-wsgi-py3 python3-yaml bind9 bind9utils pxelinux ipxe syslinux-common curl wget rsync
 }`,
 
 	`if ! python3 -c "import django" &>/dev/null; then
-    DEBIAN_FRONTEND=noninteractive apt-get install -y python3-pip 2>/dev/null || true
-    pip3 install "django>=3.2,<5" --break-system-packages 2>/dev/null || pip3 install "django>=3.2,<5" 2>/dev/null || true
+    DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 install -y python3-pip
+    pip3 install "django>=3.2,<5" --break-system-packages || pip3 install "django>=3.2,<5"
 fi`,
 
 	`for svc in named.service isc-dhcp-server.service cobblerd.service; do
     svc_dir="/etc/systemd/system/${svc}.d"
     mkdir -p "$svc_dir"
-    cp /tmp/tpl_no_rate_limit.conf "${svc_dir}/override.conf"
+    cp /root/.cms-cobbler-tpl/tpl_no_rate_limit.conf "${svc_dir}/override.conf"
 done
 mkdir -p /etc/systemd/system/isc-dhcp-server.service.d
 mkdir -p /etc/systemd/system/cobblerd.service.d
-cat /tmp/tpl_isc_dhcp_timeout.conf >> /etc/systemd/system/isc-dhcp-server.service.d/override.conf
-cat /tmp/tpl_cobblerd_timeout.conf >> /etc/systemd/system/cobblerd.service.d/override.conf
+cat /root/.cms-cobbler-tpl/tpl_isc_dhcp_timeout.conf >> /etc/systemd/system/isc-dhcp-server.service.d/override.conf
+cat /root/.cms-cobbler-tpl/tpl_cobblerd_timeout.conf >> /etc/systemd/system/cobblerd.service.d/override.conf
 systemctl daemon-reload`,
 
-	`INT_IF=$(ip -o link show 2>/dev/null | awk -F': ' '/{{jumpstart_mac_internal}}/{print $2}' | head -1)
+	`INT_IF=$(ip -o link show 2>/dev/null | awk -F': ' 'tolower($0) ~ /{{jumpstart_mac_internal}}/{print $2; exit}' || true)
 [ -z "$INT_IF" ] && INT_IF="enp1s0"
-MAIN_IF=$(ip -o link show 2>/dev/null | awk -F': ' '/{{jumpstart_mac_main}}/{print $2}' | head -1)
+MAIN_IF=$(ip -o link show 2>/dev/null | awk -F': ' 'tolower($0) ~ /{{jumpstart_mac_main}}/{print $2; exit}' || true)
 [ -z "$MAIN_IF" ] && MAIN_IF="enp2s0"
 IFACES_LINE="INTERFACESv4=\"${INT_IF} ${MAIN_IF}\""
 if grep -q 'INTERFACESv4=' /etc/default/isc-dhcp-server 2>/dev/null; then
@@ -232,10 +231,13 @@ else
     echo "${IFACES_LINE}" >> /etc/default/isc-dhcp-server
 fi`,
 
-	`python3 /tmp/tpl_settings_patch.py > /tmp/settings-patched.yaml && cp /tmp/settings-patched.yaml /etc/cobbler/settings.yaml`,
+	`tmp_settings=$(mktemp /root/.cms-cobbler-tpl/settings-patched.XXXXXX)
+trap 'rm -f "$tmp_settings"' EXIT
+python3 /root/.cms-cobbler-tpl/tpl_settings_patch.py > "$tmp_settings"
+install -m 0644 "$tmp_settings" /etc/cobbler/settings.yaml`,
 
-	`cp /tmp/tpl_dhcp.template /etc/cobbler/dhcp.template
-cp /tmp/tpl_named.template /etc/cobbler/named.template
+	`cp /root/.cms-cobbler-tpl/tpl_dhcp.template /etc/cobbler/dhcp.template
+cp /root/.cms-cobbler-tpl/tpl_named.template /etc/cobbler/named.template
 mkdir -p /var/cache/bind/data
 chown -R bind:bind /var/cache/bind`,
 
@@ -261,7 +263,8 @@ exportfs -ra`,
 a2enconf cobbler 2>/dev/null || true`,
 
 	`for svc in tftpd-hpa apache2 cobblerd nfs-kernel-server named; do
-    systemctl restart $svc && systemctl enable $svc
+    systemctl restart "$svc"
+    systemctl enable "$svc"
 done`,
 }
 
@@ -400,37 +403,37 @@ func (p *Phase) uploadTemplates(ctx context.Context, jumpIP string) error {
 		return err
 	}
 
-	return p.pool.WithSFTP(ctx, jumpIP, func(sftpClient *sftp.Client) error {
-		for dst, content := range templates {
-			f, err := sftpClient.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC)
-			if err != nil {
-				return fmt.Errorf("failed to open remote file %s: %w", dst, err)
-			}
-			_ = f.Chmod(0644)
-			_, copyErr := f.Write(content)
-			_ = f.Close()
-			if copyErr != nil {
-				return fmt.Errorf("failed to write template %s: %w", dst, copyErr)
-			}
+	if _, stderr, code, err := p.pool.RunCommand(ctx, jumpIP, "install -d -m 0700 "+shell.Quote(cobblerTemplateDir)); err != nil || code != 0 {
+		return fmt.Errorf("failed to create Cobbler template staging dir %s (exit %d): %v %s",
+			cobblerTemplateDir, code, err, strings.TrimSpace(stderr))
+	}
+
+	paths := make([]string, 0, len(templates))
+	for dst := range templates {
+		paths = append(paths, dst)
+	}
+	sort.Strings(paths)
+	for _, dst := range paths {
+		if err := p.pool.CopyContent(ctx, jumpIP, templates[dst], dst, 0644); err != nil {
+			return fmt.Errorf("failed to upload template %s: %w", dst, err)
 		}
-		return nil
-	})
+	}
+	return nil
 }
 
 // renderedTemplates reads every embedded Cobbler template and substitutes the
 // configured network, jumpstart addresses and MACs. Keeping this separate from
-// the SFTP upload makes the rendering unit-testable (FakeExecutor cannot open a
-// real *sftp.Client).
+// the upload makes the rendering directly unit-testable.
 func (p *Phase) renderedTemplates() (map[string][]byte, error) {
 	templates := map[string]string{
-		"templates/systemd/no-rate-limit.conf":            "/tmp/tpl_no_rate_limit.conf",
-		"templates/systemd/isc-dhcp-timeout.conf":         "/tmp/tpl_isc_dhcp_timeout.conf",
-		"templates/systemd/cobblerd-timeout.conf":         "/tmp/tpl_cobblerd_timeout.conf",
-		"templates/cobbler/settings-patch.py":             "/tmp/tpl_settings_patch.py",
-		"templates/cobbler/dhcp.template":                 "/tmp/tpl_dhcp.template",
-		"templates/cobbler/named.template":                "/tmp/tpl_named.template",
-		"templates/cobbler/ubuntu-24.04-autoinstall.yaml": "/tmp/tpl_autoinstall.yaml",
-		"templates/cobbler/casper_initrd_tcp.sh":          "/tmp/casper_initrd_tcp.sh",
+		"templates/systemd/no-rate-limit.conf":            cobblerTemplateDir + "/tpl_no_rate_limit.conf",
+		"templates/systemd/isc-dhcp-timeout.conf":         cobblerTemplateDir + "/tpl_isc_dhcp_timeout.conf",
+		"templates/systemd/cobblerd-timeout.conf":         cobblerTemplateDir + "/tpl_cobblerd_timeout.conf",
+		"templates/cobbler/settings-patch.py":             cobblerTemplateDir + "/tpl_settings_patch.py",
+		"templates/cobbler/dhcp.template":                 cobblerTemplateDir + "/tpl_dhcp.template",
+		"templates/cobbler/named.template":                cobblerTemplateDir + "/tpl_named.template",
+		"templates/cobbler/ubuntu-24.04-autoinstall.yaml": cobblerTemplateDir + "/tpl_autoinstall.yaml",
+		"templates/cobbler/casper_initrd_tcp.sh":          cobblerTemplateDir + "/casper_initrd_tcp.sh",
 	}
 	renderer, err := p.cobblerTemplateReplacer()
 	if err != nil {
@@ -450,7 +453,7 @@ func (p *Phase) renderedTemplates() (map[string][]byte, error) {
 func (p *Phase) installCobbler(ctx context.Context, jumpIP string) error {
 	logging.Info("Waiting for package manager lock to be released...")
 	if err := p.pool.WaitForAptLock(ctx, jumpIP); err != nil {
-		logging.Warn("Apt lock wait returned: %v (continuing)", err)
+		return fmt.Errorf("apt lock wait failed: %w", err)
 	}
 
 	if err := p.runCobblerInstallSteps(ctx, jumpIP); err != nil {
@@ -474,7 +477,8 @@ func (p *Phase) runCobblerInstallSteps(ctx context.Context, jumpIP string) error
 	}
 	for i, step := range cobblerInstallSteps {
 		logging.Info("Executing install step %d/%d...", i+1, len(cobblerInstallSteps))
-		if _, err := p.pool.RunScript(ctx, jumpIP, renderer.Replace(step)); err != nil {
+		script := "set -euo pipefail\n" + renderer.Replace(step)
+		if _, err := p.pool.RunScript(ctx, jumpIP, script); err != nil {
 			return fmt.Errorf("install step %d failed: %w", i+1, err)
 		}
 	}
@@ -527,13 +531,28 @@ func (p *Phase) ensureCobblerObjects(ctx context.Context, jumpIP string) error {
 
 // publishAuthorizedKeys serves the jumpstart's public keys through Cobbler's
 // Apache so the PXE installers can inject them into the deployed account.
+// It reads the non-root deploy user's authorized_keys (resolved via getent
+// passwd) and never /root/.ssh/authorized_keys, because Ubuntu cloud images
+// prefix /root/.ssh/authorized_keys with a forced-command rejection ("exit 142").
 func (p *Phase) publishAuthorizedKeys(ctx context.Context, jumpIP string) error {
 	logging.Info("Publishing node authorized keys through Cobbler...")
-	script := cobblerVars.Replace(`set -e
+	deployUser := p.cfg.SSHUser()
+	script := fmt.Sprintf(`set -euo pipefail
 mkdir -p /var/www/cobbler/pub
 [ -f /root/.ssh/id_ed25519 ] || ssh-keygen -t ed25519 -N "" -f /root/.ssh/id_ed25519
-{ cat /root/.ssh/id_ed25519.pub; cat /root/.ssh/authorized_keys 2>/dev/null || true; } | awk '!seen[$0]++' > /var/www/cobbler/pub/authorized_keys
-chmod 644 /var/www/cobbler/pub/authorized_keys`)
+deploy_entry=$(getent passwd %[1]s | head -n 1 || true)
+if [ -z "$deploy_entry" ]; then
+    printf 'deploy account %%s does not exist on jumpstart\n' %[1]s >&2
+    exit 1
+fi
+deploy_home=$(printf '%%s\n' "$deploy_entry" | cut -d: -f6)
+deploy_keys="${deploy_home}/.ssh/authorized_keys"
+tmp_keys=$(mktemp /var/www/cobbler/pub/.authorized_keys.XXXXXX)
+trap 'rm -f "$tmp_keys"' EXIT
+{ cat /root/.ssh/id_ed25519.pub; [ -r "$deploy_keys" ] && cat "$deploy_keys" || true; } | awk 'NF && !seen[$0]++' > "$tmp_keys"
+chmod 644 "$tmp_keys"
+mv -f "$tmp_keys" /var/www/cobbler/pub/authorized_keys
+trap - EXIT`, shell.Quote(deployUser))
 	_, err := p.pool.RunScript(ctx, jumpIP, script)
 	return err
 }
@@ -612,7 +631,7 @@ fi
 # SQASHFS I/O errors and install-batches never sees SSH. The helper verifies
 # the mirror (md5sum -c) and appends a cpio segment to casper/initrd that
 # forces the mount over TCP (ro,tcp); a failure here must abort the phase.
-install -m 0755 /tmp/casper_initrd_tcp.sh /usr/local/bin/casper_initrd_tcp.sh
+install -m 0755 /root/.cms-cobbler-tpl/casper_initrd_tcp.sh /usr/local/bin/casper_initrd_tcp.sh
 /usr/local/bin/casper_initrd_tcp.sh "$MIRROR"
 
 # Stamp after the patch succeeded, so a failed run is rebuilt next time.
@@ -627,7 +646,7 @@ stat -c '%s:%Y' "$ISO_FILE" > "$STAMP"`)
 func (p *Phase) ensureProfile(ctx context.Context, jumpIP string) error {
 	script := cobblerVars.Replace(`set -e
 mkdir -p /etc/cobbler/autoinstall_templates /var/lib/cobbler/templates
-cp /tmp/tpl_autoinstall.yaml /etc/cobbler/autoinstall_templates/ubuntu-24.04-autoinstall.yaml
+cp /root/.cms-cobbler-tpl/tpl_autoinstall.yaml /etc/cobbler/autoinstall_templates/ubuntu-24.04-autoinstall.yaml
 cp /etc/cobbler/autoinstall_templates/ubuntu-24.04-autoinstall.yaml /var/lib/cobbler/templates/ubuntu-24.04-autoinstall.yaml
 
 # cobbler distro report and cobbler profile report return exit 0 even when

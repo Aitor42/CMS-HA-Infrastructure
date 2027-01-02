@@ -52,9 +52,11 @@ func TestPKIPhaseRun(t *testing.T) {
 	fake := &testutil.FakeExecutor{
 		RunFunc: func(_ context.Context, _ string, cmd string) (string, string, int, error) {
 			switch {
+			case strings.Contains(cmd, "mktemp -d /root/.step/lb-cert.XXXXXX"):
+				return "/root/.step/lb-cert.AbCd12\n", "", 0, nil
 			case strings.Contains(cmd, "cat /root/.step/certs/root_ca.crt"):
 				return string(rootPEM), "", 0, nil
-			case strings.Contains(cmd, "cat /tmp/cms-lb.crt"):
+			case strings.Contains(cmd, "cms-lb.crt"):
 				return string(certPEM) + "===CMSKEY===\n" + string(keyPEM), "", 0, nil
 			default:
 				return "", "", 0, nil
@@ -85,12 +87,14 @@ func TestPKIPhaseRun(t *testing.T) {
 		}
 	}
 
-	// The root CA goes to every non-jumpstart node and is trusted there.
-	if got := string(fake.Files["192.168.10.11"]["/usr/local/share/ca-certificates/cms_root_ca.crt"]); got != string(rootPEM) {
-		t.Errorf("master root CA = %q, want the CA PEM", got)
-	}
-	if !hasCommand(fake.Commands, "192.168.10.11", "update-ca-certificates") {
-		t.Error("master did not refresh its CA trust store")
+	// The root CA goes to every node (including jumpstart) and is trusted there.
+	for _, host := range []string{"192.168.10.10", "192.168.10.11"} {
+		if got := string(fake.Files[host]["/usr/local/share/ca-certificates/cms_root_ca.crt"]); got != string(rootPEM) {
+			t.Errorf("root CA on %s = %q, want the CA PEM", host, got)
+		}
+		if !hasCommand(fake.Commands, host, "update-ca-certificates") {
+			t.Errorf("%s did not refresh its CA trust store", host)
+		}
 	}
 
 	// The LB certificate and key are installed and nginx is reloaded.
@@ -107,6 +111,7 @@ func TestPKIPhaseRun(t *testing.T) {
 		"CMS_CA_URL='https://ca.internal.local:8443'",
 		"CMS_ROOT_CA='/usr/local/share/ca-certificates/cms_root_ca.crt'",
 		"CMS_CA_NAME='CMS Local CA'",
+		"CMS_RENEW_WITHIN='720h'",
 	} {
 		if !strings.Contains(env, want) {
 			t.Errorf("LB PKI environment is missing %q:\n%s", want, env)
@@ -140,9 +145,11 @@ func TestPKIPhaseRejectsCertificateWithoutEverySAN(t *testing.T) {
 	fake := &testutil.FakeExecutor{
 		RunFunc: func(_ context.Context, _ string, cmd string) (string, string, int, error) {
 			switch {
+			case strings.Contains(cmd, "mktemp -d /root/.step/lb-cert.XXXXXX"):
+				return "/root/.step/lb-cert.AbCd12\n", "", 0, nil
 			case strings.Contains(cmd, "cat /root/.step/certs/root_ca.crt"):
 				return string(rootPEM), "", 0, nil
-			case strings.Contains(cmd, "cat /tmp/cms-lb.crt"):
+			case strings.Contains(cmd, "cms-lb.crt"):
 				return string(certPEM) + "===CMSKEY===\n" + string(keyPEM), "", 0, nil
 			default:
 				return "", "", 0, nil
@@ -160,9 +167,70 @@ func TestPKIPhaseRejectsCertificateWithoutEverySAN(t *testing.T) {
 	if hasCommand(fake.Commands, "192.168.20.101", "systemctl reload nginx") {
 		t.Error("nginx was reloaded with a certificate that does not cover the VIP")
 	}
-	// The rejected certificate's key must not linger on the CA host.
-	if !hasCommand(fake.Commands, cfg.Nodes.Jumpstart.IP, "rm -f /tmp/cms-lb.crt /tmp/cms-lb.key") {
-		t.Error("the CA host kept /tmp/cms-lb.crt and /tmp/cms-lb.key after a rejected certificate")
+	// The rejected certificate's key directory must not linger on the CA host.
+	if !hasCommand(fake.Commands, cfg.Nodes.Jumpstart.IP, "rm -rf -- '/root/.step/lb-cert.AbCd12'") {
+		t.Error("the CA host kept /root/.step/lb-cert.AbCd12 after a rejected certificate")
+	}
+}
+
+func TestPKIPhaseCleansKeyDirWhenIssuanceFails(t *testing.T) {
+	cfg := pkiConfig(t)
+	_, _, rootPEM, err := testutil.NewTestCertificate(cfg.LBTLSSANs(), cfg.PKICommonName(),
+		time.Now().Add(-time.Hour), time.Now().Add(90*24*time.Hour))
+	if err != nil {
+		t.Fatalf("NewTestCertificate: %v", err)
+	}
+	fake := &testutil.FakeExecutor{
+		RunFunc: func(_ context.Context, _ string, cmd string) (string, string, int, error) {
+			switch {
+			case strings.Contains(cmd, "mktemp -d /root/.step/lb-cert.XXXXXX"):
+				return "/root/.step/lb-cert.Fail12\n", "", 0, nil
+			case strings.Contains(cmd, "cat /root/.step/certs/root_ca.crt"):
+				return string(rootPEM), "", 0, nil
+			case strings.Contains(cmd, "step ca certificate"):
+				return "", "issuance failed", 1, nil
+			default:
+				return "", "", 0, nil
+			}
+		},
+	}
+
+	if err := pki.NewPhase(cfg, fake).Run(t.Context()); err == nil {
+		t.Fatal("expected issuance failure")
+	}
+	if !hasCommand(fake.Commands, cfg.Nodes.Jumpstart.IP, "rm -rf -- '/root/.step/lb-cert.Fail12'") {
+		t.Error("private staging dir was not cleaned up when certificate issuance failed")
+	}
+}
+
+func TestPKIPhaseDoesNotOverwriteExistingCAPassword(t *testing.T) {
+	cfg := pkiConfig(t)
+	certPEM, keyPEM, rootPEM, err := testutil.NewTestCertificate(cfg.LBTLSSANs(), cfg.PKICommonName(),
+		time.Now().Add(-time.Hour), time.Now().Add(90*24*time.Hour))
+	if err != nil {
+		t.Fatalf("NewTestCertificate: %v", err)
+	}
+	fake := &testutil.FakeExecutor{
+		RunFunc: func(_ context.Context, _ string, cmd string) (string, string, int, error) {
+			switch {
+			case strings.Contains(cmd, "[ -f /root/.step/certs/root_ca.crt ] && echo exists"):
+				return "exists\n", "", 0, nil
+			case strings.Contains(cmd, "mktemp -d /root/.step/lb-cert.XXXXXX"):
+				return "/root/.step/lb-cert.ReRun1\n", "", 0, nil
+			case strings.Contains(cmd, "cat /root/.step/certs/root_ca.crt"):
+				return string(rootPEM), "", 0, nil
+			case strings.Contains(cmd, "cms-lb.crt"):
+				return string(certPEM) + "===CMSKEY===\n" + string(keyPEM), "", 0, nil
+			default:
+				return "", "", 0, nil
+			}
+		},
+	}
+	if err := pki.NewPhase(cfg, fake).Run(t.Context()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if _, overwritten := fake.Files[cfg.Nodes.Jumpstart.IP]["/root/.step/password.txt"]; overwritten {
+		t.Error("initCA overwrote /root/.step/password.txt on an already initialized CA")
 	}
 }
 

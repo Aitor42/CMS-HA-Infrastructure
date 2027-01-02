@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Aitor42/CMS-HA-Infrastructure/internal/config"
 	"github.com/Aitor42/CMS-HA-Infrastructure/internal/testutil"
 )
 
@@ -161,5 +162,34 @@ func TestValidateIssuedCertificateRejectsNonPEM(t *testing.T) {
 	err := validateIssuedCertificate("not a certificate", "not a key", "not a root", []string{"cms.internal.local"}, time.Now())
 	if err == nil || !strings.Contains(err.Error(), "not PEM") {
 		t.Fatalf("validateIssuedCertificate() = %v, want the non-PEM error", err)
+	}
+}
+
+func TestLBCertRenewWithinHours(t *testing.T) {
+	cases := []struct {
+		name     string
+		lifetime int
+		minDays  int
+		want     int
+	}{
+		{"default 90d", 2160, 14, 720},
+		{"default omitted minDays uses 30d default on 45d cert", 1080, 0, 720},
+		{"short 20d respects minDays", 480, 14, 336},
+		{"short 10d with default 30d minDays clamps below lifetime", 240, 0, 239},
+		{"strict verify minDays overrides 720h", 2160, 45, 1080},
+		{"long 1y caps default at 720h", 8760, 14, 720},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &config.Config{
+				PKI: config.PKIConfig{
+					CertLifetimeHours: tc.lifetime,
+					CertMinValidDays:  tc.minDays,
+				},
+			}
+			if got := lbCertRenewWithinHours(cfg); got != tc.want {
+				t.Errorf("lbCertRenewWithinHours() = %d, want %d", got, tc.want)
+			}
+		})
 	}
 }

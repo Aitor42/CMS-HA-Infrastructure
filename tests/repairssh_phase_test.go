@@ -62,7 +62,7 @@ func TestRepairSSHPhaseUsesExecutor(t *testing.T) {
 		if n.IP == "" {
 			continue
 		}
-		if !hasCommand(fake.Commands, n.IP, "hostnamectl set-hostname "+n.FQDN) {
+		if !hasCommand(fake.Commands, n.IP, "hostnamectl set-hostname '"+n.FQDN+"'") {
 			t.Errorf("no hostnamectl command for %s", n.IP)
 		}
 		hosts := fake.Files[n.IP]["/etc/hosts"]

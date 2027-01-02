@@ -20,7 +20,7 @@ func TestTLSRenewScript(t *testing.T) {
 	content := string(script)
 
 	for _, want := range []string{
-		`RENEW_WITHIN="720h"`,
+		`RENEW_WITHIN="${CMS_RENEW_WITHIN:-720h}"`,
 		`RENEW_ARGS=(--expires-in "$RENEW_WITHIN")`,
 		`if [ "${RENEW_FORCE:-0}" = "1" ]; then`,
 		`RENEW_ARGS=(--force)`,
@@ -57,12 +57,13 @@ func TestTLSRenewScript(t *testing.T) {
 		t.Error("cms-tls-renew.sh uses an --expires-in above the certificate lifetime")
 	}
 
-	// step exits 0 when the certificate is not due, so "not renewed" must be
-	// handled before the exit-code branch or the timer would report a renewal
-	// that never happened.
-	notRenewed := strings.Index(content, `grep -qi "not renewed"`)
+	// Non-zero exit status must be checked before "not renewed" so a failure
+	// whose message contains "not renewed" is never masked as exit 0; and
+	// "not renewed" must come before logging a successful reload.
 	statusBranch := strings.Index(content, `if [ "$status" -ne 0 ]`)
-	if notRenewed < 0 || statusBranch < 0 || notRenewed > statusBranch {
-		t.Error("cms-tls-renew.sh must check \"not renewed\" before the exit-code branch")
+	notRenewed := strings.Index(content, `grep -qi "not renewed"`)
+	renewedLog := strings.Index(content, `certificate renewed and nginx reloaded`)
+	if statusBranch < 0 || notRenewed < 0 || renewedLog < 0 || statusBranch > notRenewed || notRenewed > renewedLog {
+		t.Error("cms-tls-renew.sh must check exit status first, then \"not renewed\", then log renewal")
 	}
 }

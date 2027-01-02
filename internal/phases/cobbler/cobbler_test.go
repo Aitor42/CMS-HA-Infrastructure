@@ -183,7 +183,7 @@ func TestEnsureProfileUsesListForExistenceChecks(t *testing.T) {
 func TestInstallCobblerStopsAtFailingStep(t *testing.T) {
 	fake := &testutil.FakeExecutor{
 		RunFunc: func(_ context.Context, _ string, cmd string) (string, string, int, error) {
-			if strings.Contains(cmd, "apt-get install -y cobbler") {
+			if strings.Contains(cmd, "install -y cobbler") {
 				return "", "package not found", 1, nil
 			}
 			return "", "", 0, nil
@@ -200,6 +200,46 @@ func TestInstallCobblerStopsAtFailingStep(t *testing.T) {
 	}
 }
 
+func TestInstallCobblerStepsAreStrictAndSigned(t *testing.T) {
+	fake := &testutil.FakeExecutor{
+		RunFunc: func(_ context.Context, _ string, cmd string) (string, string, int, error) {
+			if strings.Contains(cmd, `echo "mirror=$fresh objects=$objects"`) {
+				return "mirror=1 objects=1\n", "", 0, nil
+			}
+			return "", "", 0, nil
+		},
+	}
+	p := &Phase{cfg: cobblerConfig(), pool: fake}
+	if err := p.installCobbler(t.Context(), "10.10.0.10"); err != nil {
+		t.Fatalf("installCobbler: %v", err)
+	}
+	for i := 0; i < len(cobblerInstallSteps); i++ {
+		if !strings.HasPrefix(fake.Scripts[i].Cmd, "set -euo pipefail\n") {
+			t.Errorf("install step %d missing set -euo pipefail", i+1)
+		}
+		if strings.Contains(fake.Scripts[i].Cmd, "[trusted=yes]") || strings.Contains(fake.Scripts[i].Cmd, "xUbuntu_22.04") {
+			t.Errorf("install step %d still contains unsigned Ubuntu 22.04 fallback", i+1)
+		}
+	}
+	// C5: publishAuthorizedKeys must read the deploy user's authorized_keys via
+	// getent passwd and never /root/.ssh/authorized_keys.
+	foundPublish := false
+	for _, s := range fake.Scripts {
+		if strings.Contains(s.Cmd, "/var/www/cobbler/pub/authorized_keys") {
+			foundPublish = true
+			if strings.Contains(s.Cmd, "/root/.ssh/authorized_keys") {
+				t.Errorf("publishAuthorizedKeys still reads /root/.ssh/authorized_keys:\n%s", s.Cmd)
+			}
+			if !strings.Contains(s.Cmd, "getent passwd 'deploy'") {
+				t.Errorf("publishAuthorizedKeys did not look up deploy user via getent:\n%s", s.Cmd)
+			}
+		}
+	}
+	if !foundPublish {
+		t.Error("publishAuthorizedKeys script was not executed")
+	}
+}
+
 func TestRenderedTemplatesUseTheConfiguredNetwork(t *testing.T) {
 	p := &Phase{cfg: cobblerConfig()}
 	rendered, err := p.renderedTemplates()
@@ -207,7 +247,12 @@ func TestRenderedTemplatesUseTheConfiguredNetwork(t *testing.T) {
 		t.Fatalf("renderedTemplates: %v", err)
 	}
 
-	dhcp := string(rendered["/tmp/tpl_dhcp.template"])
+	noRateLimit := string(rendered[cobblerTemplateDir+"/tpl_no_rate_limit.conf"])
+	if !strings.Contains(noRateLimit, "[Unit]") || strings.Contains(noRateLimit, "[Service]") {
+		t.Errorf("no-rate-limit.conf must place StartLimit* under [Unit]:\n%s", noRateLimit)
+	}
+
+	dhcp := string(rendered[cobblerTemplateDir+"/tpl_dhcp.template"])
 	for _, want := range []string{
 		"subnet 10.10.0.0 netmask 255.255.255.0",
 		"range dynamic-bootp 10.10.0.50 10.10.0.99",
@@ -222,13 +267,16 @@ func TestRenderedTemplatesUseTheConfiguredNetwork(t *testing.T) {
 		}
 	}
 
-	settings := string(rendered["/tmp/tpl_settings_patch.py"])
+	settings := string(rendered[cobblerTemplateDir+"/tpl_settings_patch.py"])
 	if !strings.Contains(settings, `server = "10.10.0.10"`) {
 		t.Errorf("rendered settings-patch.py does not use the jumpstart IP:\n%s", settings)
 	}
 
-	autoinstall := string(rendered["/tmp/tpl_autoinstall.yaml"])
+	autoinstall := string(rendered[cobblerTemplateDir+"/tpl_autoinstall.yaml"])
 	for _, want := range []string{
+		"\nusers:\n",
+		"updates: none",
+		"--connect-timeout 5 --max-time 15",
 		"http://10.10.0.10/cblr/pub/authorized_keys",
 		"http://10.20.0.10/cblr/pub/authorized_keys",
 		"http://10.10.0.10/cblr/svc/op/nopxe/system/$hostname",
@@ -245,7 +293,7 @@ func TestRenderedTemplatesUseTheConfiguredNetwork(t *testing.T) {
 		t.Errorf("rendered autoinstall template ignores ssh.user:\n%s", autoinstall)
 	}
 
-	named := string(rendered["/tmp/tpl_named.template"])
+	named := string(rendered[cobblerTemplateDir+"/tpl_named.template"])
 	if strings.Contains(named, "172.20.32.3") {
 		t.Errorf("rendered named.template still forwards to the hosted runner resolver:\n%s", named)
 	}

@@ -67,6 +67,21 @@ func TestVerifyVIPOwnershipRequiresExactlyOneHolder(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("unreachable LB fails even if other LB holds VIP", func(t *testing.T) {
+		fake := &testutil.FakeExecutor{
+			RunFunc: func(_ context.Context, host, _ string) (string, string, int, error) {
+				if host == "192.168.20.103" {
+					return "2: enp1s0    inet 192.168.20.100/24 brd 192.168.20.255 scope global enp1s0\n", "", 0, nil
+				}
+				return "", "connection refused", 255, context.DeadlineExceeded
+			},
+		}
+		err := NewPhase(cfg, fake).(*Phase).verifyVIPOwnership(t.Context(), []string{"192.168.20.103", "192.168.20.104"})
+		if err == nil || !strings.Contains(err.Error(), "unreachable LBs") {
+			t.Fatalf("verifyVIPOwnership() = %v, want unreachable LB failure", err)
+		}
+	})
 }
 
 func TestVerifyHTTPSProbesEveryBalancerWithVhost(t *testing.T) {

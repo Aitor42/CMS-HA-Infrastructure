@@ -26,7 +26,8 @@ spec:
   failedJobsHistoryLimit: 1
   jobTemplate:
     spec:
-      backoffLimit: 0
+      backoffLimit: 2
+      activeDeadlineSeconds: 1800
       template:
         metadata:
           labels:
@@ -49,6 +50,13 @@ spec:
             - name: fetch
               image: rclone/rclone:1.76.0@sha256:7cbeec24a44f206067597c0368be4de90ae19a64d5113c7d1938bd737a81e466
               imagePullPolicy: IfNotPresent
+              resources:
+                requests:
+                  memory: "32Mi"
+                  cpu: "50m"
+                limits:
+                  memory: "128Mi"
+                  cpu: "250m"
               envFrom:
                 - configMapRef:
                     name: backup-config
@@ -93,6 +101,13 @@ spec:
             - name: verify
               image: mariadb:10.11@sha256:d769e37960821dfdcf096954f6e7ac89f747e116c1bba98e48edd265dfc7deae
               imagePullPolicy: IfNotPresent
+              resources:
+                requests:
+                  memory: "128Mi"
+                  cpu: "100m"
+                limits:
+                  memory: "384Mi"
+                  cpu: "500m"
               envFrom:
                 - configMapRef:
                     name: backup-config
@@ -106,14 +121,16 @@ spec:
                     ''|*[!0-9]*) echo "[ERROR] Invalid restore operation start timestamp"; exit 1 ;;
                   esac
                   echo "[$(date)] Initializing ephemeral MariaDB data dir..."
-                  mariadb-install-db --datadir=/tmp/mysqldata --auth-root-authentication-method=normal >/dev/null
+                  rm -rf /staging/mysqldata /tmp/mysqld.sock /tmp/mysqld.pid /tmp/mysqld.log
+                  mariadb-install-db --datadir=/staging/mysqldata --auth-root-authentication-method=normal >/dev/null
 
                   echo "[$(date)] Starting ephemeral MariaDB..."
                   # The pod runs as root (it writes the metric into the host
                   # textfile directory), and mariadbd refuses to start as root
                   # unless it is told explicitly to do so.
-                  mariadbd --datadir=/tmp/mysqldata --socket=/tmp/mysqld.sock \
+                  mariadbd --datadir=/staging/mysqldata --socket=/tmp/mysqld.sock \
                     --skip-networking --pid-file=/tmp/mysqld.pid --user=root \
+                    --innodb-buffer-pool-size=64M --innodb-use-native-aio=0 \
                     >/tmp/mysqld.log 2>&1 &
                   READY=0
                   for _ in $(seq 1 60); do
@@ -154,7 +171,9 @@ spec:
                   echo "[$(date)] Database restore drill OK in ${DURATION}s (including S3 download; not CMS RTO)"
 
                   NOW=$(date +%s)
-                  cat > /host-metrics/cms_backup_restore.prom <<EOF
+                  TMP_METRIC=$(mktemp /host-metrics/.cms_backup_restore.prom.XXXXXX)
+                  trap 'rm -f "${TMP_METRIC}"' EXIT
+                  cat > "${TMP_METRIC}" <<EOF
                   # HELP cms_backup_restore_last_success_timestamp_seconds Unix time of the last successful restore drill.
                   # TYPE cms_backup_restore_last_success_timestamp_seconds gauge
                   cms_backup_restore_last_success_timestamp_seconds ${NOW}
@@ -162,7 +181,9 @@ spec:
                   # TYPE cms_backup_restore_duration_seconds gauge
                   cms_backup_restore_duration_seconds ${DURATION}
                   EOF
-                  chmod 0644 /host-metrics/cms_backup_restore.prom
+                  chmod 0644 "${TMP_METRIC}"
+                  mv -f "${TMP_METRIC}" /host-metrics/cms_backup_restore.prom
+                  trap - EXIT
               volumeMounts:
                 - name: staging
                   mountPath: /staging

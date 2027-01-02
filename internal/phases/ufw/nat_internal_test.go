@@ -34,6 +34,8 @@ func TestRenderNATRulesUsesConfiguredNetworks(t *testing.T) {
 		t.Errorf("rendered rules contain an unresolved placeholder:\n%s", got)
 	}
 	for _, want := range []string{
+		"-F PREROUTING",
+		"-F POSTROUTING",
 		"-A PREROUTING -i ens3 -p tcp --dport 80 -j DNAT --to-destination 10.20.0.100:80",
 		"-A PREROUTING -i ens3 -p tcp --dport 443 -j DNAT --to-destination 10.20.0.100:443",
 		"-A POSTROUTING -s 10.10.0.0/16 -o ens3 -j MASQUERADE",
@@ -73,11 +75,14 @@ func TestRenderNATRulesRejectsInvalidSpec(t *testing.T) {
 func TestWANIfaceByMAC(t *testing.T) {
 	fake := &testutil.FakeExecutor{RunFunc: func(_ context.Context, _, cmd string) (string, string, int, error) {
 		if strings.Contains(cmd, "ip -o link") {
+			if !strings.Contains(cmd, "tolower($0) ~ /52:54:00:aa:bb:cc/") {
+				t.Errorf("MAC lookup is not case-insensitive: %s", cmd)
+			}
 			return "enp3s0\n", "", 0, nil
 		}
 		return "", "", 1, nil
 	}}
-	got, err := WANIface(t.Context(), fake, testRouterIP, "52:54:00:10:00:02")
+	got, err := WANIface(t.Context(), fake, testRouterIP, "52:54:00:AA:BB:CC")
 	if err != nil || got != "enp3s0" {
 		t.Fatalf("WANIface() = %q, %v; want enp3s0", got, err)
 	}

@@ -83,6 +83,9 @@ func (p *Phase) registrationScript() (string, error) {
 		if node.FQDN == "" {
 			return "", fmt.Errorf("node %s has no FQDN; Cobbler cannot set its hostname", node.Name)
 		}
+		if strings.TrimSpace(node.IP) == "" {
+			return "", fmt.Errorf("node %s has no IP address; cannot register it in Cobbler", node.Name)
+		}
 
 		cobblerServerIP := jumpIP
 		if ip := net.ParseIP(node.IP); ip != nil && mainNet.Contains(ip) {

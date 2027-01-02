@@ -127,6 +127,10 @@ func (p *Phase) generatedHieraData() ([]byte, error) {
 			seen[address] = true
 		}
 	}
+	caPort := p.cfg.PKI.CAPort
+	if caPort == 0 {
+		caPort = 8443
+	}
 	data := map[string]any{
 		"cms_ha::deploy_user":       p.cfg.SSHUser(),
 		"cms_ha::jumpstart_ip":      p.cfg.Nodes.Jumpstart.IP,
@@ -136,6 +140,7 @@ func (p *Phase) generatedHieraData() ([]byte, error) {
 		"cms_ha::main_vip":          p.cfg.LBVIP(),
 		"cms_ha::monitor_ip":        p.cfg.Nodes.Monitor.IP,
 		"cms_ha::storage_ip":        p.cfg.Nodes.Storage.IP,
+		"cms_ha::pki_ca_port":       caPort,
 		"cms_ha::hosts_content":     p.hostsContent(),
 		"cms_ha::cms_frontend_ips":  frontendIPs,
 	}

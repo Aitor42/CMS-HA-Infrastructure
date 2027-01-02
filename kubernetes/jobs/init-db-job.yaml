@@ -51,6 +51,7 @@ spec:
             - /bin/bash
             - -c
             - |
+              set -euo pipefail
               echo "[+] Esperando a que MariaDB esté disponible..."
               READY=false
               for i in $(seq 1 30); do

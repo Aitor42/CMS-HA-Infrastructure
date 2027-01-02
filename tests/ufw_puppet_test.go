@@ -69,6 +69,7 @@ func TestJumpstartUFWScopesProvisioningServices(t *testing.T) {
 		// assuming the libvirt NIC order.
 		"lookup('cms_ha::internal_cidr'",
 		"lookup('cms_ha::main_cidr'",
+		"lookup('cms_ha::pki_ca_port'",
 		"ufw allow in on ${internal_iface} to any port 67 proto udp",
 		"ufw allow in on ${main_iface} to any port 67 proto udp",
 	} {

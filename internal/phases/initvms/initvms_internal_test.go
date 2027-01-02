@@ -348,6 +348,24 @@ func TestCloudInterfaces(t *testing.T) {
 		}
 	})
 
+	t.Run("router WAN fallback to main still gets DHCP", func(t *testing.T) {
+		cfgWithWAN := *cfg
+		cfgWithWAN.Nodes.Router.MACWAN = "52:54:00:10:00:02"
+		got, err := cloudInterfaces(&cfgWithWAN,
+			config.NodeDetail{Name: "router", IP: "192.168.10.1"},
+			[]libvirt.NetworkOpt{
+				{Network: "internal", Mac: "52:54:00:10:01:02"},
+				{Network: "main", Mac: "52:54:00:10:02:02"},
+				{Network: "main", Mac: "52:54:00:10:00:02"},
+			})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !got[2].DHCP || got[2].Metric != 100 || got[2].IP != "" {
+			t.Errorf("fallback WAN interface = %+v, want DHCP metric 100 with no static IP", got[2])
+		}
+	})
+
 	t.Run("non-/24 networks keep their prefix", func(t *testing.T) {
 		cfg := *cfg
 		cfg.Network.Internal = config.NetworkDetail{CIDR: "192.168.10.0/25", Gateway: "192.168.10.1"}
@@ -634,5 +652,15 @@ func TestVerifyNetworkDefinitionRejectsBridgeAndDomainDrift(t *testing.T) {
 				t.Fatalf("verifyNetworkDefinition() = %v, want an error containing %q", err, tc.wantErr)
 			}
 		})
+	}
+}
+
+func TestOutputHasCIDRMatchesExactToken(t *testing.T) {
+	out := "3: virbr-int    inet 192.168.10.254/24 brd 192.168.10.255 scope global virbr-int\n"
+	if !outputHasCIDR(out, "192.168.10.254/24") {
+		t.Error("expected exact match for 192.168.10.254/24")
+	}
+	if outputHasCIDR(out, "192.168.10.25/24") || outputHasCIDR(out, "192.168.10.2/24") {
+		t.Error("outputHasCIDR matched a prefix substring")
 	}
 }

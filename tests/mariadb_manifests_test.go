@@ -39,9 +39,32 @@ func TestMariaDBConfigMapIsActuallyMounted(t *testing.T) {
 		"mountPath: /etc/mysql/conf.d/custom.cnf",
 		"subPath: custom.cnf",
 		"configMap:",
+		"startupProbe:",
+		"healthcheck.sh",
+		"--su-mysql",
+		"--innodb_initialized",
 	} {
 		if !strings.Contains(statefulSet, want) {
 			t.Errorf("mariadb-statefulset.yaml missing %q", want)
 		}
+	}
+
+	initJob := read("kubernetes/jobs/init-db-job.yaml")
+	if !strings.Contains(initJob, "set -euo pipefail") {
+		t.Error("kubernetes/jobs/init-db-job.yaml must set -euo pipefail")
+	}
+
+	pv := read("kubernetes/base/mariadb-pv.yaml")
+	pvc := read("kubernetes/base/mariadb-pvc.yaml")
+	if !strings.Contains(pv, "claimRef:") || !strings.Contains(pv, "name: mariadb-pvc") {
+		t.Error("mariadb-pv.yaml must pin claimRef to cms/mariadb-pvc")
+	}
+	if !strings.Contains(pvc, "volumeName: mariadb-pv") {
+		t.Error("mariadb-pvc.yaml must pin volumeName to mariadb-pv")
+	}
+
+	backupPV := read("kubernetes/backups/mariadb-backup-pv.yaml")
+	if !strings.Contains(backupPV, "claimRef:") || !strings.Contains(backupPV, "name: mariadb-backup-pvc") || !strings.Contains(backupPV, "volumeName: mariadb-backup-pv") {
+		t.Error("mariadb-backup-pv.yaml must pin PV/PVC binding with claimRef and volumeName")
 	}
 }
