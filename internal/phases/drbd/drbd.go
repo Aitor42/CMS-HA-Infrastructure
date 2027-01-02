@@ -20,6 +20,7 @@ import (
 	"github.com/Aitor42/CMS-HA-Infrastructure/internal/phases"
 	"github.com/Aitor42/CMS-HA-Infrastructure/internal/phases/catalog"
 	"github.com/Aitor42/CMS-HA-Infrastructure/internal/retry"
+	"github.com/Aitor42/CMS-HA-Infrastructure/internal/shell"
 	"github.com/Aitor42/CMS-HA-Infrastructure/internal/ssh"
 	cryptossh "golang.org/x/crypto/ssh"
 )
@@ -204,6 +205,16 @@ func (p *Phase) initDRBDMetadata(ctx context.Context, pair []config.NodeDetail) 
 	// plain RunParallel only surfaces stdout.
 	initScript := `set -e
 modprobe drbd
+role=$(drbdadm role cms_data 2>/dev/null || true)
+disk=$(drbdadm dstate cms_data 2>/dev/null || true)
+case "${role%%/*}" in
+    Primary|Secondary)
+        if [ "${disk%%/*}" != "Diskless" ] && [ -n "${disk%%/*}" ]; then
+            drbdadm adjust cms_data
+            exit 0
+        fi
+        ;;
+esac
 if ! drbdadm create-md cms_data; then
     drbdadm dump-md cms_data >/dev/null 2>&1 || {
         echo "drbdadm create-md failed and no existing metadata was found" >&2
@@ -287,28 +298,48 @@ func (p *Phase) resolvePrimary(ctx context.Context, pair []config.NodeDetail) (c
 	}
 
 	// Neither peer is Primary. Prefer a disk that is already UpToDate so the
-	// promotion does not need --force; if neither is (a brand-new pair), fall
-	// back to master1 with --force to seed the initial sync.
+	// promotion does not need --force. Otherwise, only force-promote when:
+	//   - both peers are Inconsistent (a brand-new uninitialized pair), or
+	//   - exactly one peer is Consistent and the other is Inconsistent.
+	// When both peers are Consistent (disconnected nodes with unknown relative
+	// freshness) or any other mixed state exists, fail closed rather than risk
+	// overwriting newer data.
 	chosen := states[0]
+	foundUpToDate := false
+	consistentCount := 0
+	inconsistentCount := 0
 	for _, state := range states {
-		if state.disk == "UpToDate" {
-			chosen = state
-			break
+		switch state.disk {
+		case "UpToDate":
+			if !foundUpToDate {
+				chosen = state
+				foundUpToDate = true
+			}
+		case "Consistent":
+			consistentCount++
+			if !foundUpToDate {
+				chosen = state
+			}
+		case "Inconsistent":
+			inconsistentCount++
 		}
 	}
 
 	promoteCmd := "drbdadm primary cms_data"
-	if chosen.disk != "UpToDate" {
-		// --force is only safe for a disk that has never held authoritative
-		// data (a brand-new pair is Inconsistent/Consistent). Forcing an
-		// Outdated, Failed or DUnknown disk would publish stale or unreadable
-		// data as the new authority.
-		switch chosen.disk {
-		case "Inconsistent", "Consistent":
-			logging.Warn("No DRBD peer reports an UpToDate disk; forcing the initial promotion on %s (local disk %s).", chosen.node.Name, chosen.disk)
+	if !foundUpToDate {
+		switch {
+		case consistentCount == 1 && inconsistentCount == len(states)-1:
+			logging.Warn("No DRBD peer reports an UpToDate disk; forcing promotion on the sole Consistent peer %s (other peer Inconsistent).", chosen.node.Name)
+			promoteCmd += " --force"
+		case inconsistentCount == len(states) && len(states) > 0:
+			logging.Warn("No DRBD peer reports an UpToDate disk; forcing the initial promotion on %s (both peers Inconsistent).", chosen.node.Name)
 			promoteCmd += " --force"
 		default:
-			return config.NodeDetail{}, fmt.Errorf("refusing to promote %s: local disk state is %s, not UpToDate; resolve the disk before deploying", chosen.node.Name, chosen.disk)
+			peerSummary := make([]string, 0, len(states))
+			for _, s := range states {
+				peerSummary = append(peerSummary, fmt.Sprintf("%s=%s", s.node.Name, s.disk))
+			}
+			return config.NodeDetail{}, fmt.Errorf("refusing to promote %s: local disk state is %s, not UpToDate (peers: %s); resolve the disk before deploying", chosen.node.Name, chosen.disk, strings.Join(peerSummary, ", "))
 		}
 	}
 
@@ -345,8 +376,8 @@ func (p *Phase) waitForReplication(ctx context.Context, primary config.NodeDetai
 		// Primary whose local disk is stale.
 		role := drbdLocalRole(out)
 		localDisk := drbdLocalDisk(out)
-		connected := strings.Contains(out, "Established") || strings.Contains(out, "Connected")
-		diskReady := strings.Contains(out, "peer-disk:UpToDate") || strings.Contains(out, "ds:UpToDate") || strings.Contains(out, "SyncTarget")
+		connected := strings.Contains(out, "Established") || strings.Contains(out, "Connected") || strings.Contains(out, "SyncSource") || strings.Contains(out, "SyncTarget")
+		diskReady := strings.Contains(out, "peer-disk:UpToDate") || strings.Contains(out, "ds:UpToDate") || strings.Contains(out, "SyncTarget") || strings.Contains(out, "SyncSource")
 		if role != "Primary" || localDisk != "UpToDate" || !connected || !diskReady {
 			return fmt.Errorf("replication not ready (local role %q, local disk %q): %s", role, localDisk, strings.TrimSpace(out))
 		}
@@ -362,13 +393,18 @@ func (p *Phase) waitForReplication(ctx context.Context, primary config.NodeDetai
 // DRBD Primary.
 func (p *Phase) formatAndMount(ctx context.Context, primary config.NodeDetail) error {
 	logging.Info("Formatting and mounting DRBD volume on %s...", primary.Name)
-	mountCmd := `
+	mountCmd := `set -euo pipefail
 mkdir -p /mnt/data/mariadb
 if ! blkid /dev/drbd0 >/dev/null 2>&1; then
     mkfs.ext4 -F /dev/drbd0
 fi
 if ! mountpoint -q /mnt/data/mariadb; then
     mount /dev/drbd0 /mnt/data/mariadb
+fi
+src=$(findmnt -rn -M /mnt/data/mariadb -o SOURCE)
+if [[ "$src" == *$'\n'* ]] || [ "$(readlink -f "$src")" != "$(readlink -f /dev/drbd0)" ]; then
+    echo "/mnt/data/mariadb is mounted from unexpected device: $src" >&2
+    exit 1
 fi
 `
 	if _, err := p.pool.RunScript(ctx, primary.IP, mountCmd); err != nil {
@@ -417,7 +453,7 @@ func (p *Phase) deployFailoverScripts(ctx context.Context, pair []config.NodeDet
 		if err := p.pool.CopyContent(ctx, ip, []byte(watchdogServiceContent), "/etc/systemd/system/drbd-failover-watchdog.service", 0644); err != nil {
 			return fmt.Errorf("failed to deploy watchdog service to %s: %w", ip, err)
 		}
-		if _, stderr, code, err := p.pool.RunCommand(ctx, ip, "systemctl daemon-reload && systemctl enable --now drbd-failover-watchdog.service && systemctl enable drbd.service"); err != nil || code != 0 {
+		if _, stderr, code, err := p.pool.RunCommand(ctx, ip, "systemctl daemon-reload && systemctl enable drbd-failover-watchdog.service && systemctl restart drbd-failover-watchdog.service && systemctl enable drbd.service"); err != nil || code != 0 {
 			return fmt.Errorf("failed to enable DRBD services on %s (exit %d): %v %s", ip, code, err, strings.TrimSpace(stderr))
 		}
 	}
@@ -502,6 +538,9 @@ func (p *Phase) setupFencing(ctx context.Context, pair []config.NodeDetail) erro
 	if (p.cfg.DRBD.FenceCommand == "") != (p.cfg.DRBD.FenceStateCommand == "") {
 		return fmt.Errorf("both fencing commands must be configured together")
 	}
+	if strings.ContainsAny(p.cfg.DRBD.FenceCommand, "\r\n\x00") || strings.ContainsAny(p.cfg.DRBD.FenceStateCommand, "\r\n\x00") {
+		return fmt.Errorf("fencing commands cannot contain line breaks or NUL bytes")
+	}
 	for _, node := range pair {
 		if !fenceDomainPattern.MatchString(node.Name) {
 			return fmt.Errorf("invalid fencing domain %q", node.Name)
@@ -576,7 +615,12 @@ func (p *Phase) deployFenceArtifacts(ctx context.Context, pair []config.NodeDeta
 			PeerDomain        string
 			FenceCommand      string
 			FenceStateCommand string
-		}{fenceRequired, peer.Name, offCmd, stateCmd}
+		}{
+			FenceRequired:     shell.Quote(fenceRequired),
+			PeerDomain:        shell.Quote(peer.Name),
+			FenceCommand:      shell.Quote(offCmd),
+			FenceStateCommand: shell.Quote(stateCmd),
+		}
 
 		var buf bytes.Buffer
 		if err := confTmpl.Execute(&buf, data); err != nil {

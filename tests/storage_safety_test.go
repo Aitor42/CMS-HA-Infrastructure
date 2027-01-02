@@ -569,3 +569,393 @@ func TestStorageSafetyFrontendWiring(t *testing.T) {
 		}
 	}
 }
+
+func TestStorageSafetyDRBDBootPreventsSplitBrain(t *testing.T) {
+	tests := []struct {
+		name        string
+		promote     string
+		roleScript  string
+		cstateCmd   string
+		wantPromote bool
+		wantDemote  bool
+	}{
+		{
+			name:    "rebooted-master1-waits-and-sees-peer-primary",
+			promote: "1",
+			roleScript: `n=$(cat "$TEST_DIR/n" 2>/dev/null || echo 0); n=$((n+1)); echo "$n" > "$TEST_DIR/n"
+if [ "$n" -le 1 ]; then echo "Secondary/Unknown"; else echo "Secondary/Primary"; fi`,
+			cstateCmd: `n=$(cat "$TEST_DIR/n" 2>/dev/null || echo 0)
+if [ "$n" -le 1 ]; then echo "WFConnection"; else echo "Connected"; fi`,
+			wantPromote: false,
+		},
+		{
+			name:        "rebooted-master1-disconnected-never-promotes-blindly",
+			promote:     "1",
+			roleScript:  `echo "Secondary/Unknown"`,
+			cstateCmd:   `echo "WFConnection"`,
+			wantPromote: false,
+		},
+		{
+			name:        "rebooted-master1-connected-to-secondary-promotes",
+			promote:     "1",
+			roleScript:  `echo "Secondary/Secondary"`,
+			cstateCmd:   `echo "Connected"`,
+			wantPromote: true,
+		},
+		{
+			name:    "stale-primary-standalone-stands-down-and-stays-secondary",
+			promote: "1",
+			roleScript: `if [ -f "$TEST_DIR/demoted" ]; then echo "Secondary/Primary"; else echo "Primary/Unknown"; fi`,
+			cstateCmd:  `if [ -f "$TEST_DIR/demoted" ]; then echo "Connected"; else echo "StandAlone"; fi`,
+			wantPromote: false,
+			wantDemote:  true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			storageSafetyWrite(t, filepath.Join(dir, "bash-env"), "sleep() { SECONDS=$((SECONDS+2)); }\n")
+			drbdadm := `#!/bin/sh
+case "$1" in
+  role) ` + tc.roleScript + ` ;;
+  cstate) ` + tc.cstateCmd + ` ;;
+  secondary) echo "secondary" >> "$TEST_DIR/actions"; : > "$TEST_DIR/demoted" ;;
+  primary) echo "primary" >> "$TEST_DIR/actions" ;;
+  *) echo "$1" >> "$TEST_DIR/actions" ;;
+esac
+`
+			storageSafetyWrite(t, filepath.Join(dir, "drbdadm"), drbdadm)
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, "bash", filepath.Join("..", "templates", "drbd", "drbd-boot.sh"))
+			cmd.Env = append(os.Environ(),
+				"PATH="+dir+":"+os.Getenv("PATH"),
+				"BASH_ENV="+filepath.Join(dir, "bash-env"),
+				"TEST_DIR="+dir,
+				"PROMOTE="+tc.promote,
+				"ROLE_TIMEOUT=6",
+			)
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("drbd-boot.sh failed: %v\n%s", err, out)
+			}
+			actionsBytes, _ := os.ReadFile(filepath.Join(dir, "actions"))
+			actions := string(actionsBytes)
+			if got := strings.Contains(actions, "\nprimary\n") || strings.HasPrefix(actions, "primary\n"); got != tc.wantPromote {
+				t.Fatalf("promoted=%v, want %v\nactions:\n%s\noutput:\n%s", got, tc.wantPromote, actions, out)
+			}
+			if tc.wantDemote && !strings.Contains(actions, "secondary") {
+				t.Fatalf("expected stand-down demote\nactions:\n%s\noutput:\n%s", actions, out)
+			}
+		})
+	}
+}
+
+func TestStorageSafetyWatchdogGuardsSplitBrain(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		role   string
+		cstate string
+	}{
+		{"standalone-primary", "Primary/Unknown", "StandAlone"},
+		{"dual-primary", "Primary/Primary", "Connected"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			storageSafetyWrite(t, filepath.Join(dir, "mount-state"), "/dev/drbd0 ext4 rw /\n")
+			storageSafetyWrite(t, filepath.Join(dir, "kubeconfig"), "fake")
+			storageSafetyWrite(t, filepath.Join(dir, "bash-env"), `function [() {
+  if builtin [ "$#" -eq 3 ] && builtin [ "$1" = -b ]; then return 0; fi
+  builtin [ "$@"
+}
+sleep() { exit 0; }
+`)
+			fakes := map[string]string{
+				"drbdadm": `case "$1" in
+  role) echo "` + tc.role + `" ;;
+  cstate) echo "` + tc.cstate + `" ;;
+  *) echo "drbdadm $*" >> "$TEST_DIR/actions" ;;
+esac`,
+				"findmnt":    `cat "$TEST_DIR/mount-state"`,
+				"mountpoint": `test -s "$TEST_DIR/mount-state"`,
+				"mount":      `echo "mount $*" >> "$TEST_DIR/actions"`,
+				"kubectl": `echo "kubectl $*" >> "$TEST_DIR/actions"
+case "$1 $2" in
+  "get nodes") echo "storage1.lab" ;;
+  "get node") echo "" ;;
+  "get pod") echo "storage2.lab" ;;
+esac`,
+			}
+			for name, body := range fakes {
+				storageSafetyWrite(t, filepath.Join(dir, name), "#!/bin/sh\n"+body+"\n")
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, "bash", filepath.Join("..", "templates", "drbd", "drbd-watchdog.sh"))
+			cmd.Env = append(os.Environ(),
+				"PATH="+dir+":"+os.Getenv("PATH"),
+				"BASH_ENV="+filepath.Join(dir, "bash-env"),
+				"TEST_DIR="+dir,
+				"KUBECONFIG="+filepath.Join(dir, "kubeconfig"),
+				"HOSTNAME=storage1.lab",
+				"GATEWAY=192.0.2.1",
+			)
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("watchdog error: %v\n%s", err, out)
+			}
+			actionsBytes, _ := os.ReadFile(filepath.Join(dir, "actions"))
+			actions := string(actionsBytes)
+			for _, forbidden := range []string{"drbd-status=primary", "--replicas=1", "delete pod", "mount "} {
+				if strings.Contains(actions, forbidden) {
+					t.Fatalf("split-brain watchdog performed forbidden action %q:\n%s\noutput:\n%s", forbidden, actions, out)
+				}
+			}
+		})
+	}
+}
+
+func TestStorageSafetyWatchdogExactPeerIPAndGatewayRefresh(t *testing.T) {
+	dir := t.TempDir()
+	resFile := filepath.Join(dir, "cms_data.res")
+	storageSafetyWrite(t, resFile, "resource cms_data {\n  on m1 { address 10.10.2.1:7788; }\n  on m2 { address 10.10.2.11:7788; }\n}\n")
+	rawScript := storageSafetyRead(t, "templates/drbd/drbd-watchdog.sh")
+	patched := strings.ReplaceAll(rawScript, "/etc/drbd.d/cms_data.res", resFile)
+	scriptPath := filepath.Join(dir, "watchdog.sh")
+	storageSafetyWrite(t, scriptPath, patched)
+	storageSafetyWrite(t, filepath.Join(dir, "bash-env"), `sleep() {
+  n=$(cat "$TEST_DIR/n" 2>/dev/null || echo 0)
+  n=$((n+1))
+  echo "$n" > "$TEST_DIR/n"
+  if [ "$n" -ge 2 ]; then exit 0; fi
+}
+`)
+	// Local IP is 10.10.2.11/24 (superstring of peer 10.10.2.1).
+	// Default route is absent at startup (call 1), then appears on call 2.
+	fakes := map[string]string{
+		"drbdadm": `case "$1" in
+  role) echo "Secondary/Unknown" ;;
+  cstate) echo "WFConnection" ;;
+  *) exit 0 ;;
+esac`,
+		"findmnt": `exit 1`,
+		"ip": `case "$1 $2" in
+  "route show")
+    c=$(cat "$TEST_DIR/rc" 2>/dev/null || echo 0); c=$((c+1)); echo "$c" > "$TEST_DIR/rc"
+    if [ "$c" -ge 2 ]; then echo "default via 10.10.2.254 dev eth0"; fi
+    ;;
+  *)
+    echo "2: eth0    inet 10.10.2.11/24 brd 10.10.2.255 scope global eth0"
+    ;;
+esac`,
+		"ping": `echo "ping $*" >> "$TEST_DIR/pings"
+case "$*" in
+  *"10.10.2.254"*) exit 0 ;;
+  *) exit 1 ;;
+esac`,
+		"kubectl": `exit 1`,
+	}
+	for name, body := range fakes {
+		storageSafetyWrite(t, filepath.Join(dir, name), "#!/bin/sh\n"+body+"\n")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "bash", scriptPath)
+	cmd.Env = append(os.Environ(),
+		"PATH="+dir+":"+os.Getenv("PATH"),
+		"BASH_ENV="+filepath.Join(dir, "bash-env"),
+		"TEST_DIR="+dir,
+		"KUBECONFIG="+filepath.Join(dir, "absent"),
+		"HOSTNAME=m2",
+	)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("watchdog failed: %v\n%s", err, out)
+	}
+	pingsBytes, _ := os.ReadFile(filepath.Join(dir, "pings"))
+	pings := string(pingsBytes)
+	if !strings.Contains(pings, "10.10.2.254") {
+		t.Fatalf("watchdog did not refresh GATEWAY after empty startup:\npings:\n%s\noutput:\n%s", pings, out)
+	}
+	if !strings.Contains(pings, "10.10.2.1") {
+		t.Fatalf("watchdog failed to discover peer 10.10.2.1 when local IP is 10.10.2.11:\npings:\n%s\noutput:\n%s", pings, out)
+	}
+}
+
+func TestStorageSafetyFailoverSurvivesTransientKubectlError(t *testing.T) {
+	t.Run("promote does not withdraw storage when kubectl get nodes fails", func(t *testing.T) {
+		dir := t.TempDir()
+		storageSafetyWrite(t, filepath.Join(dir, "mount-state"), "/dev/drbd0 ext4 rw /\n")
+		storageSafetyWrite(t, filepath.Join(dir, "kubeconfig"), "fake")
+		storageSafetyWrite(t, filepath.Join(dir, "bash-env"), `function [() {
+  if builtin [ "$#" -eq 3 ] && builtin [ "$1" = -b ]; then return 0; fi
+  builtin [ "$@"
+}
+`)
+		fakes := map[string]string{
+			"drbdadm": `case "$1" in
+  status) echo "cms_data role:Primary" ;;
+  role) echo "Primary/Unknown" ;;
+  *) echo "drbdadm $*" >> "$TEST_DIR/actions" ;;
+esac`,
+			"findmnt":    `cat "$TEST_DIR/mount-state"`,
+			"mountpoint": `test -s "$TEST_DIR/mount-state"`,
+			"kubectl": `echo "kubectl $*" >> "$TEST_DIR/actions"
+case "$1 $2" in
+  "get nodes") exit 1 ;;
+esac`,
+		}
+		for name, body := range fakes {
+			storageSafetyWrite(t, filepath.Join(dir, name), "#!/bin/sh\n"+body+"\n")
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, "bash", filepath.Join("..", "templates", "drbd", "drbd-failover.sh"), "promote")
+		cmd.Env = append(os.Environ(),
+			"PATH="+dir+":"+os.Getenv("PATH"),
+			"BASH_ENV="+filepath.Join(dir, "bash-env"),
+			"TEST_DIR="+dir,
+			"KUBECONFIG="+filepath.Join(dir, "kubeconfig"),
+			"HOSTNAME=storage1.lab",
+		)
+		out, err := cmd.CombinedOutput()
+		actionsBytes, _ := os.ReadFile(filepath.Join(dir, "actions"))
+		actions := string(actionsBytes)
+		if err != nil {
+			t.Fatalf("promote aborted on transient kubectl failure: %v\nactions:\n%s\noutput:\n%s", err, actions, out)
+		}
+		if strings.Contains(actions, "--replicas=0") {
+			t.Fatalf("promote withdrew storage on transient kubectl failure:\n%s", actions)
+		}
+	})
+
+	t.Run("demote still unmounts and demotes when kubectl get nodes fails", func(t *testing.T) {
+		dir := t.TempDir()
+		storageSafetyWrite(t, filepath.Join(dir, "mount-state"), "/dev/drbd0 ext4 rw /\n")
+		storageSafetyWrite(t, filepath.Join(dir, "kubeconfig"), "fake")
+		fakes := map[string]string{
+			"systemctl":  `exit 1`,
+			"mountpoint": `test -s "$TEST_DIR/mount-state"`,
+			"umount":     `echo "umount $*" >> "$TEST_DIR/actions"; : > "$TEST_DIR/mount-state"`,
+			"drbdadm":    `echo "drbdadm $*" >> "$TEST_DIR/actions"`,
+			"kubectl": `echo "kubectl $*" >> "$TEST_DIR/actions"
+case "$1 $2" in
+  "get pod") exit 1 ;;
+  "get nodes") exit 1 ;;
+esac`,
+		}
+		for name, body := range fakes {
+			storageSafetyWrite(t, filepath.Join(dir, name), "#!/bin/sh\n"+body+"\n")
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, "bash", filepath.Join("..", "templates", "drbd", "drbd-failover.sh"), "demote")
+		cmd.Env = append(os.Environ(),
+			"PATH="+dir+":"+os.Getenv("PATH"),
+			"TEST_DIR="+dir,
+			"KUBECONFIG="+filepath.Join(dir, "kubeconfig"),
+			"HOSTNAME=storage1.lab",
+		)
+		out, err := cmd.CombinedOutput()
+		actionsBytes, _ := os.ReadFile(filepath.Join(dir, "actions"))
+		actions := string(actionsBytes)
+		if err != nil {
+			t.Fatalf("demote aborted on transient kubectl failure: %v\nactions:\n%s\noutput:\n%s", err, actions, out)
+		}
+		if !strings.Contains(actions, "umount /mnt/data/mariadb") || !strings.Contains(actions, "drbdadm secondary cms_data") {
+			t.Fatalf("demote skipped umount/secondary:\n%s", actions)
+		}
+	})
+
+	t.Run("promote refuses StandAlone or peer Primary", func(t *testing.T) {
+		for _, tc := range []struct {
+			name, role, cstate string
+		}{
+			{"standalone", "Secondary/Unknown", "StandAlone"},
+			{"peer-primary", "Secondary/Primary", "Connected"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				dir := t.TempDir()
+				storageSafetyWrite(t, filepath.Join(dir, "kubeconfig"), "fake")
+				fakes := map[string]string{
+					"drbdadm": `case "$1" in
+  status) echo "cms_data role:Secondary" ;;
+  role) echo "` + tc.role + `" ;;
+  cstate) echo "` + tc.cstate + `" ;;
+  *) echo "drbdadm $*" >> "$TEST_DIR/actions" ;;
+esac`,
+					"kubectl": `echo "kubectl $*" >> "$TEST_DIR/actions"`,
+				}
+				for name, body := range fakes {
+					storageSafetyWrite(t, filepath.Join(dir, name), "#!/bin/sh\n"+body+"\n")
+				}
+				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+				defer cancel()
+				cmd := exec.CommandContext(ctx, "bash", filepath.Join("..", "templates", "drbd", "drbd-failover.sh"), "promote")
+				cmd.Env = append(os.Environ(),
+					"PATH="+dir+":"+os.Getenv("PATH"),
+					"TEST_DIR="+dir,
+					"KUBECONFIG="+filepath.Join(dir, "kubeconfig"),
+					"HOSTNAME=storage1.lab",
+				)
+				out, err := cmd.CombinedOutput()
+				if err == nil {
+					t.Fatalf("promote succeeded in %s state:\n%s", tc.name, out)
+				}
+				actionsBytes, _ := os.ReadFile(filepath.Join(dir, "actions"))
+				if strings.Contains(string(actionsBytes), "drbdadm primary") {
+					t.Fatalf("promote called drbdadm primary in %s state:\n%s", tc.name, actionsBytes)
+				}
+			})
+		}
+	})
+}
+
+func TestStorageSafetyWatchdogRefusesStandAloneSecondaryFailover(t *testing.T) {
+	dir := t.TempDir()
+	resFile := filepath.Join(dir, "cms_data.res")
+	storageSafetyWrite(t, resFile, "resource cms_data {\n  on m1 { address 10.10.2.1:7788; }\n  on m2 { address 10.10.2.2:7788; }\n}\n")
+	rawScript := storageSafetyRead(t, "templates/drbd/drbd-watchdog.sh")
+	patched := strings.ReplaceAll(rawScript, "/etc/drbd.d/cms_data.res", resFile)
+	scriptPath := filepath.Join(dir, "watchdog.sh")
+	storageSafetyWrite(t, scriptPath, patched)
+	storageSafetyWrite(t, filepath.Join(dir, "bash-env"), "sleep() { exit 0; }\n")
+	fakes := map[string]string{
+		"drbdadm": `case "$1" in
+  role) echo "Secondary/Unknown" ;;
+  cstate) echo "StandAlone" ;;
+  *) exit 0 ;;
+esac`,
+		"findmnt": `exit 1`,
+		"ip": `case "$1 $2" in
+  "route show") echo "default via 10.10.2.254 dev eth0" ;;
+  *) echo "2: eth0    inet 10.10.2.2/24 brd 10.10.2.255 scope global eth0" ;;
+esac`,
+		"ping": `echo "ping $*" >> "$TEST_DIR/pings"; exit 1`,
+	}
+	for name, body := range fakes {
+		storageSafetyWrite(t, filepath.Join(dir, name), "#!/bin/sh\n"+body+"\n")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "bash", scriptPath)
+	cmd.Env = append(os.Environ(),
+		"PATH="+dir+":"+os.Getenv("PATH"),
+		"BASH_ENV="+filepath.Join(dir, "bash-env"),
+		"TEST_DIR="+dir,
+		"KUBECONFIG="+filepath.Join(dir, "absent"),
+		"FAIL_THRESHOLD=1",
+		"HOSTNAME=m2",
+	)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("watchdog failed: %v\n%s", err, out)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "pings")); !os.IsNotExist(err) {
+		t.Fatalf("StandAlone Secondary should refuse failover before quorum/fencing checks:\n%s", out)
+	}
+	if !strings.Contains(string(out), "StandAlone") {
+		t.Fatalf("expected StandAlone refusal log:\n%s", out)
+	}
+}

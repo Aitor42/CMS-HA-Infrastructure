@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"context"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"text/template"
+	"time"
 
 	cms "github.com/Aitor42/CMS-HA-Infrastructure"
 	"github.com/Aitor42/CMS-HA-Infrastructure/internal/config"
@@ -262,5 +265,136 @@ func TestDrbdMetricsScriptUsesTheResourceName(t *testing.T) {
 	const want = `RESOURCE="${CMS_DRBD_RESOURCE:-cms_data}"`
 	if !strings.Contains(string(script), want) {
 		t.Fatalf("cms-drbd-metrics.sh must query the resource created by templates/drbd/cms-data.res, want %s", want)
+	}
+}
+
+func TestDrbdMetricsScriptParsesLocalRoleAndDiskAndSplitBrain(t *testing.T) {
+	scriptPath, err := filepath.Abs("../puppet/modules/role/files/cms-ha/cms-drbd-metrics.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tests := []struct {
+		name          string
+		statusOut     string
+		roleOut       string
+		dstateOut     string
+		cstateOut     string
+		wantPrimary   string
+		wantUpToDate  string
+		wantConnected string
+		wantSplit     string
+	}{
+		{
+			name:          "healthy-secondary-with-primary-peer",
+			statusOut:     "cms_data role:Secondary\n  disk:UpToDate\n  internal-master1 role:Primary\n    replication:Established\n    peer-disk:UpToDate\n",
+			roleOut:       "Secondary/Primary",
+			dstateOut:     "UpToDate/UpToDate",
+			cstateOut:     "Connected",
+			wantPrimary:   "0",
+			wantUpToDate:  "1",
+			wantConnected: "1",
+			wantSplit:     "0",
+		},
+		{
+			name:          "degraded-secondary-syncing-from-primary-peer",
+			statusOut:     "cms_data role:Secondary\n  disk:Inconsistent\n  internal-master1 role:Primary\n    replication:SyncTarget\n    peer-disk:UpToDate\n",
+			roleOut:       "Secondary/Primary",
+			dstateOut:     "Inconsistent/UpToDate",
+			cstateOut:     "SyncTarget",
+			wantPrimary:   "0",
+			wantUpToDate:  "0",
+			wantConnected: "1",
+			wantSplit:     "0",
+		},
+		{
+			name:          "primary-waiting-for-offline-peer-is-not-split-brain",
+			statusOut:     "cms_data role:Primary\n  disk:UpToDate\n  internal-master2 connection:Connecting\n",
+			roleOut:       "Primary/Unknown",
+			dstateOut:     "UpToDate/DUnknown",
+			cstateOut:     "WFConnection",
+			wantPrimary:   "1",
+			wantUpToDate:  "1",
+			wantConnected: "0",
+			wantSplit:     "0",
+		},
+		{
+			name:          "standalone-primary-is-split-brain",
+			statusOut:     "cms_data role:Primary\n  disk:UpToDate\n  internal-master2 connection:StandAlone\n",
+			roleOut:       "Primary/Unknown",
+			dstateOut:     "UpToDate/DUnknown",
+			cstateOut:     "StandAlone",
+			wantPrimary:   "1",
+			wantUpToDate:  "1",
+			wantConnected: "0",
+			wantSplit:     "1",
+		},
+		{
+			name:          "dual-primary-status-fallback",
+			statusOut:     "cms_data role:Primary\n  disk:UpToDate\n  internal-master2 role:Primary\n    replication:Established\n    peer-disk:UpToDate\n",
+			roleOut:       "",
+			dstateOut:     "",
+			cstateOut:     "",
+			wantPrimary:   "1",
+			wantUpToDate:  "1",
+			wantConnected: "1",
+			wantSplit:     "1",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			outDir := filepath.Join(dir, "metrics")
+			drbdadm := filepath.Join(dir, "drbdadm")
+			body := `#!/bin/sh
+case "$1" in
+  status) printf '%s' "$FAKE_STATUS" ;;
+  role) printf '%s\n' "$FAKE_ROLE" ;;
+  dstate) printf '%s\n' "$FAKE_DSTATE" ;;
+  cstate) printf '%s\n' "$FAKE_CSTATE" ;;
+  *) exit 1 ;;
+esac
+`
+			if err := os.WriteFile(drbdadm, []byte(body), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, "bash", scriptPath)
+			cmd.Env = append(os.Environ(),
+				"PATH="+dir+":"+os.Getenv("PATH"),
+				"CMS_TEXTFILE_DIR="+outDir,
+				"FAKE_STATUS="+tc.statusOut,
+				"FAKE_ROLE="+tc.roleOut,
+				"FAKE_DSTATE="+tc.dstateOut,
+				"FAKE_CSTATE="+tc.cstateOut,
+			)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("cms-drbd-metrics.sh failed: %v\n%s", err, out)
+			}
+			outPath := filepath.Join(outDir, "cms_drbd.prom")
+			info, err := os.Stat(outPath)
+			if err != nil {
+				t.Fatalf("stat metrics: %v", err)
+			}
+			if info.Mode().Perm() != 0o644 {
+				t.Fatalf("metrics mode = %o, want 0644", info.Mode().Perm())
+			}
+			data, err := os.ReadFile(outPath)
+			if err != nil {
+				t.Fatalf("read metrics: %v", err)
+			}
+			metrics := string(data)
+			for _, wantLine := range []string{
+				"cms_drbd_primary " + tc.wantPrimary + "\n",
+				"cms_drbd_disk_up_to_date " + tc.wantUpToDate + "\n",
+				"cms_drbd_connected " + tc.wantConnected + "\n",
+				"cms_drbd_split_brain " + tc.wantSplit + "\n",
+			} {
+				if !strings.Contains(metrics, wantLine) {
+					t.Errorf("missing %q in:\n%s", wantLine, metrics)
+				}
+			}
+		})
 	}
 }

@@ -40,7 +40,11 @@ FENCE_REQUIRED="${FENCE_REQUIRED:-1}"
 [ -r "$FENCE_CONF" ] && . "$FENCE_CONF"
 export KUBECONFIG="${KUBECONFIG:-/etc/rancher/k3s/k3s.yaml}"
 
-GATEWAY="${GATEWAY:-$(ip route show default 2>/dev/null | awk '{print $3}' | head -n1)}"
+get_gateway() {
+  ip route show default 2>/dev/null | awk '$2 == "via" && !found { print $3; found=1 }'
+}
+
+GATEWAY="${GATEWAY:-$(get_gateway)}"
 STRIKE_COUNT=0
 
 log() {
@@ -56,7 +60,18 @@ local_k8s_node() {
   local short="${HOSTNAME%%.*}"
   kubectl get nodes --request-timeout=3s -o jsonpath='{.items[*].metadata.name}' 2>/dev/null \
     | tr ' ' '\n' \
-    | awk -v h="$short" 'NF { n=$0; sub(/\..*/, "", n); if (n == h) { print $0; exit } }'
+    | awk -v h="$short" 'NF && !found { n=$0; sub(/\..*/, "", n); if (n == h) { print $0; found=1 } }'
+}
+
+# Report whether DRBD_DEVICE is currently mounted at MOUNT_POINT (regardless of
+# rw/ro options) so a Secondary can unmount even a read-only error remount.
+drbd_is_mounted() {
+  local source actual expected
+  source=$(findmnt -rn -M "$MOUNT_POINT" -o SOURCE 2>/dev/null | awk 'NR == 1 { print }') || return 1
+  [ -n "$source" ] || return 1
+  actual=$(readlink -f "$source" 2>/dev/null || echo "$source")
+  expected=$(readlink -f "$DRBD_DEVICE" 2>/dev/null || echo "$DRBD_DEVICE")
+  [ -n "$expected" ] && [ "$actual" = "$expected" ]
 }
 
 # An arbitrary mountpoint (or a bind of a subdirectory) is not our data volume.
@@ -95,13 +110,23 @@ withdraw_storage() {
 }
 
 get_peer_ip() {
-  local peer=""
+  local peer="" matched_local=0 local_ips
+  local_ips=$(ip -o -4 addr show 2>/dev/null | awk '{split($4, a, "/"); print a[1]}')
+  [ -n "$local_ips" ] || { echo ""; return; }
   for ip in $(grep -oP "address \K[0-9.]+" /etc/drbd.d/cms_data.res 2>/dev/null); do
-    if ! grep -q "$ip" < <(ip -4 addr show); then
+    if grep -Fxq "$ip" <<< "$local_ips"; then
+      matched_local=1
+    elif [ -z "$peer" ]; then
       peer="$ip"
-      break
     fi
   done
+  # Only trust the discovered peer once one of the configured DRBD addresses
+  # actually belongs to this host; otherwise networking is not up yet and we
+  # must not accidentally cache our own IP as PEER_IP.
+  if [ "$matched_local" != "1" ]; then
+    echo ""
+    return
+  fi
   # No fallback address: a hardcoded peer would point at the default lab after
   # a topology change, and a wrong peer is worse than no peer. The caller
   # suppresses failover when this returns empty.
@@ -135,8 +160,13 @@ while true; do
   # 1. Ensure DRBD module and resource are loaded
   drbdadm up "$RESOURCE" 2>/dev/null || true
 
-  # 2. Query local role and connection state
-  LOCAL_ROLE=$(drbdadm role "$RESOURCE" 2>/dev/null | cut -d'/' -f1 || echo "Unknown")
+  # 2. Query local/peer role and connection state
+  ROLE_PAIR=$(drbdadm role "$RESOURCE" 2>/dev/null || echo "Unknown/Unknown")
+  LOCAL_ROLE="${ROLE_PAIR%%/*}"
+  PEER_ROLE="Unknown"
+  if [[ "$ROLE_PAIR" == */* ]]; then
+    PEER_ROLE="${ROLE_PAIR#*/}"
+  fi
   CSTATE=$(drbdadm cstate "$RESOURCE" 2>/dev/null || echo "Unknown")
 
   # ──────────────────────────────────────────────────────────────────────────
@@ -144,6 +174,16 @@ while true; do
   # ──────────────────────────────────────────────────────────────────────────
   if [ "$LOCAL_ROLE" = "Primary" ]; then
     STRIKE_COUNT=0
+
+    # Split-brain guard: if DRBD disconnected due to dual-primary (StandAlone)
+    # or both peers report Primary, refuse automatic mounting, labeling, or pod
+    # force-deletion so two watchdogs cannot ping-pong MariaDB across divergent
+    # filesystems.
+    if [ "$CSTATE" = "StandAlone" ] || [ "$PEER_ROLE" = "Primary" ]; then
+      log "CRITICAL: DRBD split-brain detected (role=$ROLE_PAIR, cstate=$CSTATE); halting automatic reconciliation until resolved."
+      sleep "$CHECK_INTERVAL"
+      continue
+    fi
 
     if ! storage_is_ready; then
       # Withdraw first, including stale labels left by an earlier successful
@@ -201,8 +241,8 @@ while true; do
   # CASE 2: Local node is SECONDARY
   # ──────────────────────────────────────────────────────────────────────────
   if [ "$LOCAL_ROLE" = "Secondary" ]; then
-    # Secondary cleanup: Ensure storage is NOT mounted locally
-    if storage_is_ready; then
+    # Secondary cleanup: Ensure storage is NOT mounted locally (including ro)
+    if storage_is_ready || drbd_is_mounted; then
       log "Secondary node has volume mounted. Unmounting $MOUNT_POINT..."
       umount "$MOUNT_POINT" 2>/dev/null || true
     fi
@@ -231,12 +271,24 @@ while true; do
         ;;
     esac
 
-    # CSTATE is disconnected (Connecting, StandAlone, Unconnected, etc.)
+    # Never auto-promote a StandAlone Secondary: StandAlone means a prior
+    # split-brain or manual disconnect left this disk diverged from the peer.
+    if [ "$CSTATE" = "StandAlone" ]; then
+      log "CRITICAL: DRBD Secondary is StandAlone (diverged/split-brain state); refusing automatic failover until manually reconciled."
+      STRIKE_COUNT=0
+      sleep "$CHECK_INTERVAL"
+      continue
+    fi
+
+    # CSTATE is disconnected (Connecting, WFConnection, Unconnected, etc.)
     # Perform Anti-Split-Brain Quorum Verification:
 
     # Quorum Check 1: Can we reach the default gateway?
-    if ! ping -c 1 -W 2 "$GATEWAY" &>/dev/null; then
-      log "WARNING: DRBD disconnected ($CSTATE), but gateway $GATEWAY is unreachable. Local node is network-isolated; suppressing failover to prevent split-brain."
+    if [ -z "$GATEWAY" ]; then
+      GATEWAY=$(get_gateway)
+    fi
+    if [ -z "$GATEWAY" ] || ! ping -c 1 -W 2 "$GATEWAY" &>/dev/null; then
+      log "WARNING: DRBD disconnected ($CSTATE), but gateway ${GATEWAY:-<unset>} is unreachable. Local node is network-isolated; suppressing failover to prevent split-brain."
       STRIKE_COUNT=0
       sleep "$CHECK_INTERVAL"
       continue
@@ -296,8 +348,8 @@ while true; do
         fi
         NEW_ROLE=$(drbdadm role "$RESOURCE" 2>/dev/null | cut -d'/' -f1 || echo "Unknown")
         log "Failover promotion execution finished. New local role: $NEW_ROLE"
-      elif [ "$FENCE_REQUIRED" = "1" ]; then
-        log "CRITICAL: refusing to promote without a confirmed fence (split-brain risk). Peer $PEER_IP stays unreachable."
+      elif [ "$FENCE_REQUIRED" != "0" ]; then
+        log "CRITICAL: refusing to promote without a confirmed fence (FENCE_REQUIRED=$FENCE_REQUIRED; split-brain risk). Peer $PEER_IP stays unreachable."
       else
         log "WARNING: FENCE_REQUIRED=0. Promoting WITHOUT fencing (best-effort; split-brain is possible)."
         if [ -x "$FAILOVER_SCRIPT" ]; then

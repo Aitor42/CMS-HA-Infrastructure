@@ -5,46 +5,67 @@
 #
 # A node that boots may still carry "Primary" in its DRBD metadata: a power
 # cut, a hypervisor crash or the fence action never gave it the chance to
-# demote itself. If the peer took over while this node was down, attaching as
-# Primary is a split brain: after-sb-2pri (disconnect) leaves both sides
-# disconnected with two writers, and the watchdog on each side would mount the
-# volume and claim the drbd-status=primary label for itself.
+# demote itself. Even when DRBD comes up as Secondary (the default on boot),
+# promoting while the peer link is still handshaking (WFConnection/Connecting)
+# would create an active-active split brain if the peer took over while this
+# node was down.
 #
-# The node that just booted is the stale one by definition, so it stands down
-# and reconnects; with after-sb-1pri (discard-secondary) the peer streams its
-# state over this disk. Only then is a promotion attempted, and DRBD refuses it
-# while the peer is Primary.
-#
-# PROMOTE=1 (internal-master1) promotes when it is safe; PROMOTE=0
-# (internal-master2) only resolves the role.
+# Wait for the peer handshake to settle before deciding:
+#   - A stale local Primary stands down on StandAlone and reconnects so the
+#     peer streams its state over this disk (after-sb-1pri discard-secondary).
+#   - PROMOTE=1 (internal-master1) promotes only when connected to the peer and
+#     the peer reports Secondary. If the peer is unreachable or StandAlone,
+#     promotion is left to drbd-watchdog.sh, which fences the peer first.
+#   - PROMOTE=0 (internal-master2) only resolves a stale local Primary.
 
 set -uo pipefail
 
 RESOURCE="${DRBD_RESOURCE:-cms_data}"
 PROMOTE="${PROMOTE:-0}"
-# A reachable peer answers the DRBD handshake within a couple of seconds; the
-# budget only matters when the peer is down, where staying Primary is correct.
+# A reachable peer answers the DRBD handshake within a couple of seconds; wait
+# up to ROLE_TIMEOUT so a rebooted master1 observes an active master2 Primary
+# instead of racing the handshake.
 DEADLINE=$((SECONDS + ${ROLE_TIMEOUT:-30}))
 
 log() { echo "[drbd-boot] $*"; }
 
+is_connected_cstate() {
+  case "${1:-}" in
+    Established|Connected|SyncSource|SyncTarget|VerifyS|VerifyT) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+read_roles() {
+  local pair status
+  pair=$(drbdadm role "$RESOURCE" 2>/dev/null || true)
+  role="${pair%%/*}"
+  if [[ "$pair" == */* ]]; then
+    peer_role="${pair#*/}"
+  else
+    status=$(drbdadm status "$RESOURCE" 2>/dev/null || true)
+    peer_role=$(awk '/^[[:space:]]+[^[:space:]]+[[:space:]]+role:/ { sub(/^.*role:/, ""); sub(/[[:space:]].*$/, ""); print; exit }' <<< "$status")
+    [ -n "$peer_role" ] || peer_role="Unknown"
+  fi
+}
+
 drbdadm up all 2>/dev/null || true
 
 STAND_DOWN=0
+role=""
+peer_role="Unknown"
+cstate=""
+
 while [ "$SECONDS" -lt "$DEADLINE" ]; do
-  role=$(drbdadm role "$RESOURCE" 2>/dev/null | cut -d/ -f1)
-  cstate=$(drbdadm cstate "$RESOURCE" 2>/dev/null)
+  read_roles
+  cstate=$(drbdadm cstate "$RESOURCE" 2>/dev/null || true)
 
-  # Not Primary: nothing to resolve (a promotion may still follow below).
-  [ "$role" = "Primary" ] || break
-
-  case "$cstate" in
-    Established|Connected)
-      # The peer is connected and, since only one side can hold Primary, it is
-      # Secondary: this node is the single writer.
+  if [ "$role" = "Primary" ]; then
+    if is_connected_cstate "$cstate"; then
+      # Connected single writer; nothing to stand down.
       break
-      ;;
-    StandAlone)
+    fi
+    if [ "$cstate" = "StandAlone" ]; then
       log "both nodes report Primary (cstate=$cstate); standing down so the peer can resync this disk"
       drbdadm secondary "$RESOURCE" 2>/dev/null \
         || drbdadm secondary --force "$RESOURCE" 2>/dev/null \
@@ -52,32 +73,47 @@ while [ "$SECONDS" -lt "$DEADLINE" ]; do
       drbdadm connect "$RESOURCE" 2>/dev/null || true
       STAND_DOWN=1
       break
-      ;;
-  esac
+    fi
+  else
+    # Passive masters do not promote on boot; once Secondary there is nothing
+    # else to resolve here.
+    if [ "$PROMOTE" != "1" ]; then
+      break
+    fi
+    # Active-boot master: wait for the handshake to settle so we see whether
+    # the peer already took over Primary while we were down.
+    if is_connected_cstate "$cstate" || [ "$cstate" = "StandAlone" ]; then
+      break
+    fi
+  fi
   sleep 2
 done
 
 if [ "$STAND_DOWN" = "1" ]; then
-  # Let the reconnect finish before the promote attempt below: a promote that
+  # Let the reconnect finish before evaluating promotion below: a promote that
   # races the handshake could win again and recreate the double writer.
   RECONNECT_DEADLINE=$((SECONDS + 30))
   while [ "$SECONDS" -lt "$RECONNECT_DEADLINE" ]; do
-    case "$(drbdadm cstate "$RESOURCE" 2>/dev/null)" in
-      Established|Connected) break ;;
-    esac
+    cstate=$(drbdadm cstate "$RESOURCE" 2>/dev/null || true)
+    if is_connected_cstate "$cstate"; then
+      break
+    fi
     sleep 2
   done
 fi
 
 if [ "$PROMOTE" = "1" ]; then
-  # Never promote out of StandAlone: that state means both sides claimed
-  # Primary and the reconnect above has not settled, so a promote here could
-  # recreate the double writer. Fails (and is ignored) while the peer is
-  # Primary, which is exactly the behaviour wanted after a failover.
-  if [ "$(drbdadm cstate "$RESOURCE" 2>/dev/null)" = "StandAlone" ]; then
-    log "refusing to promote while cstate=StandAlone (peer may still be Primary)"
-  else
+  read_roles
+  cstate=$(drbdadm cstate "$RESOURCE" 2>/dev/null || true)
+  if [ "$role" = "Primary" ]; then
+    log "already Primary (cstate=$cstate)"
+  elif is_connected_cstate "$cstate" && [ "$peer_role" = "Secondary" ]; then
+    log "peer is connected and Secondary (cstate=$cstate); promoting $RESOURCE to Primary"
     drbdadm primary "$RESOURCE" 2>/dev/null || true
+  elif [ "$peer_role" = "Primary" ]; then
+    log "peer is already Primary (cstate=$cstate); staying Secondary"
+  else
+    log "refusing to promote while disconnected or unsettled (cstate=$cstate, peer_role=$peer_role); leaving failover to watchdog"
   fi
 fi
 

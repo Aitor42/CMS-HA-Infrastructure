@@ -281,7 +281,7 @@ groups:
           summary: "DRBD split-brain on {{ $labels.instance }}"
           description: >-
             The DRBD resource on {{ $labels.instance }} reports StandAlone or
-            WFConnection for more than 1 minute. The peers have diverged;
+            dual-Primary for more than 1 minute. The peers have diverged;
             fencing and manual reconciliation are required.
 
       # No node reports the Primary role: the DRBD device is not writable

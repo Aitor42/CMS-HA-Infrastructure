@@ -130,6 +130,12 @@ func (c *Config) validateTopology() error {
 	if (c.DRBD.FenceCommand == "") != (c.DRBD.FenceStateCommand == "") {
 		return fmt.Errorf("drbd.fence_command and drbd.fence_state_command must be set together (or both left empty to auto-derive)")
 	}
+	if strings.ContainsAny(c.DRBD.FenceCommand, "\r\n\x00") {
+		return fmt.Errorf("drbd.fence_command cannot contain line breaks or NUL bytes")
+	}
+	if strings.ContainsAny(c.DRBD.FenceStateCommand, "\r\n\x00") {
+		return fmt.Errorf("drbd.fence_state_command cannot contain line breaks or NUL bytes")
+	}
 	if len(c.Nodes.LBs) < 2 {
 		return fmt.Errorf("at least 2 load balancer nodes are required for HA (got %d)", len(c.Nodes.LBs))
 	}

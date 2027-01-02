@@ -2,6 +2,9 @@ package tests
 
 import (
 	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -335,5 +338,175 @@ func TestDRBDPhaseRefusesToForceAnOutdatedDisk(t *testing.T) {
 	}
 	if hasCommand(fake.Commands, cfg.Nodes.Masters[0].IP, "drbdadm primary cms_data") {
 		t.Error("an Outdated disk must not be promoted, not even with --force")
+	}
+}
+
+func TestDRBDPhaseInitMetadataIsIdempotentWhenAlreadyActive(t *testing.T) {
+	cfg := drbdConfig()
+	master1 := cfg.Nodes.Masters[0].IP
+	master2 := cfg.Nodes.Masters[1].IP
+	fake := &testutil.FakeExecutor{
+		RunFunc: func(_ context.Context, host, cmd string) (string, string, int, error) {
+			switch {
+			case strings.Contains(cmd, "drbdadm role cms_data"):
+				if host == master1 {
+					return "Primary/Secondary\n", "", 0, nil
+				}
+				return "Secondary/Primary\n", "", 0, nil
+			case strings.Contains(cmd, "drbdadm dstate cms_data"):
+				return "UpToDate/UpToDate\n", "", 0, nil
+			case strings.Contains(cmd, "drbdadm status cms_data"):
+				return "cms_data role:Primary\n  disk:UpToDate\n  master2 role:Secondary\n    replication:Established\n    peer-disk:UpToDate\n", "", 0, nil
+			}
+			return "", "", 0, nil
+		},
+	}
+
+	if err := drbd.NewPhase(cfg, fake).Run(t.Context()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	for _, ip := range []string{master1, master2} {
+		if !hasScript(fake.Scripts, ip, "Primary|Secondary") || !hasScript(fake.Scripts, ip, "drbdadm adjust cms_data") {
+			t.Errorf("%s initDRBDMetadata must detect an already-active resource and run drbdadm adjust", ip)
+		}
+		if !hasCommand(fake.Commands, ip, "systemctl restart drbd-failover-watchdog.service") {
+			t.Errorf("%s deployFailoverScripts must restart drbd-failover-watchdog.service so updated scripts/conf take effect", ip)
+		}
+	}
+}
+
+func TestDRBDPhasePrefersConsistentOverInconsistentAndRefusesMixedInconsistentOutdated(t *testing.T) {
+	t.Run("prefers Consistent peer over Inconsistent master1", func(t *testing.T) {
+		cfg := drbdConfig()
+		master1 := cfg.Nodes.Masters[0].IP
+		master2 := cfg.Nodes.Masters[1].IP
+		promoted := false
+		fake := &testutil.FakeExecutor{
+			RunFunc: func(_ context.Context, host, cmd string) (string, string, int, error) {
+				switch {
+				case strings.Contains(cmd, "drbdadm primary cms_data"):
+					if host != master2 {
+						t.Errorf("promoted %s, want Consistent peer master2", host)
+					}
+					promoted = true
+					return "", "", 0, nil
+				case strings.Contains(cmd, "drbdadm role cms_data"):
+					if host == master2 && promoted {
+						return "Primary/Secondary\n", "", 0, nil
+					}
+					return "Secondary/Secondary\n", "", 0, nil
+				case strings.Contains(cmd, "drbdadm dstate cms_data"):
+					if host == master2 {
+						return "Consistent/Inconsistent\n", "", 0, nil
+					}
+					return "Inconsistent/Consistent\n", "", 0, nil
+				case strings.Contains(cmd, "drbdadm status cms_data"):
+					return "cms_data role:Primary\n  disk:UpToDate\n  master1 role:Secondary\n    replication:Established\n    peer-disk:UpToDate\n", "", 0, nil
+				}
+				return "", "", 0, nil
+			},
+		}
+		if err := drbd.NewPhase(cfg, fake).Run(t.Context()); err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if !promoted {
+			t.Fatal("Consistent peer was not promoted")
+		}
+		if hasCommand(fake.Commands, master1, "drbdadm primary cms_data") {
+			t.Fatal("Inconsistent master1 must not be force-promoted over Consistent master2")
+		}
+	})
+
+	t.Run("refuses to force Inconsistent master1 when peer is Outdated", func(t *testing.T) {
+		cfg := drbdConfig()
+		master1 := cfg.Nodes.Masters[0].IP
+		master2 := cfg.Nodes.Masters[1].IP
+		fake := &testutil.FakeExecutor{
+			RunFunc: func(_ context.Context, host, cmd string) (string, string, int, error) {
+				switch {
+				case strings.Contains(cmd, "drbdadm role cms_data"):
+					return "Secondary/Secondary\n", "", 0, nil
+				case strings.Contains(cmd, "drbdadm dstate cms_data"):
+					if host == master1 {
+						return "Inconsistent/Outdated\n", "", 0, nil
+					}
+					return "Outdated/Inconsistent\n", "", 0, nil
+				}
+				return "", "", 0, nil
+			},
+		}
+		if err := drbd.NewPhase(cfg, fake).Run(t.Context()); err == nil {
+			t.Fatal("Run succeeded when forcing an Inconsistent disk over an Outdated peer")
+		}
+		if hasCommand(fake.Commands, master1, "drbdadm primary cms_data") || hasCommand(fake.Commands, master2, "drbdadm primary cms_data") {
+			t.Fatal("must not promote when neither peer is UpToDate/Consistent and not a brand-new Inconsistent/Inconsistent pair")
+		}
+	})
+
+	t.Run("refuses to force either peer when both are Consistent", func(t *testing.T) {
+		cfg := drbdConfig()
+		master1 := cfg.Nodes.Masters[0].IP
+		master2 := cfg.Nodes.Masters[1].IP
+		fake := &testutil.FakeExecutor{
+			RunFunc: func(_ context.Context, _ string, cmd string) (string, string, int, error) {
+				switch {
+				case strings.Contains(cmd, "drbdadm role cms_data"):
+					return "Secondary/Unknown\n", "", 0, nil
+				case strings.Contains(cmd, "drbdadm dstate cms_data"):
+					return "Consistent/DUnknown\n", "", 0, nil
+				}
+				return "", "", 0, nil
+			},
+		}
+		if err := drbd.NewPhase(cfg, fake).Run(t.Context()); err == nil {
+			t.Fatal("Run succeeded when both peers were Consistent (ambiguous freshness)")
+		}
+		if hasCommand(fake.Commands, master1, "drbdadm primary cms_data") || hasCommand(fake.Commands, master2, "drbdadm primary cms_data") {
+			t.Fatal("must not force-promote when both peers are Consistent")
+		}
+	})
+}
+
+func TestDRBDPhaseFenceConfSafelyQuotesSingleQuotes(t *testing.T) {
+	cfg := drbdConfig()
+	cfg.DRBD.Fencing = true
+	cfg.DRBD.FenceCommand = "ssh host 'virsh destroy {domain}'"
+	cfg.DRBD.FenceStateCommand = "ssh host 'virsh domstate {domain}'"
+	master1 := cfg.Nodes.Masters[0].IP
+	fake := &testutil.FakeExecutor{
+		RunFunc: func(_ context.Context, host, cmd string) (string, string, int, error) {
+			switch {
+			case strings.Contains(cmd, "drbdadm role cms_data"):
+				if host == master1 {
+					return "Primary/Secondary\n", "", 0, nil
+				}
+				return "Secondary/Primary\n", "", 0, nil
+			case strings.Contains(cmd, "drbdadm dstate cms_data"):
+				return "UpToDate/UpToDate\n", "", 0, nil
+			case strings.Contains(cmd, "drbdadm status cms_data"):
+				return "cms_data role:Primary\n  disk:UpToDate\n  master2 role:Secondary\n    replication:Established\n    peer-disk:UpToDate\n", "", 0, nil
+			}
+			return "", "", 0, nil
+		},
+	}
+
+	if err := drbd.NewPhase(cfg, fake).Run(t.Context()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	conf := string(fake.Files[master1]["/etc/drbd-fence.conf"])
+	if conf == "" {
+		t.Fatal("missing /etc/drbd-fence.conf")
+	}
+	confPath := filepath.Join(t.TempDir(), "drbd-fence.conf")
+	if err := os.WriteFile(confPath, []byte(conf), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := exec.Command("bash", "-c", `. "$1"; printf '%s\n%s\n' "$FENCE_COMMAND" "$FENCE_STATE_COMMAND"`, "_", confPath).CombinedOutput()
+	if err != nil {
+		t.Fatalf("bash failed sourcing drbd-fence.conf: %v\n%s\nconf:\n%s", err, out, conf)
+	}
+	want := cfg.DRBD.FenceCommand + "\n" + cfg.DRBD.FenceStateCommand + "\n"
+	if string(out) != want {
+		t.Fatalf("sourced values = %q, want %q", string(out), want)
 	}
 }

@@ -324,15 +324,16 @@ func (f *FailoverTester) testDRBDFailover(ctx context.Context, opts FailoverOpts
 			f.logFailoverDiagnostics(ctx, "the DRBD Primary did not come back after the failover")
 		} else if !retry.Wait(ctx, restoreRoleTimeout, 5*time.Second, func() bool {
 			// The return path is part of the scenario: a restarted master must
-			// come back as the Secondary. A node that keeps the Primary role it
-			// had before the restart is a split brain — the pod runs on standby
-			// while the restarted node also believes it owns the volume.
+			// come back as the Secondary and finish resyncing before the next
+			// scenario runs. A node that keeps Primary is a split brain, and
+			// killing the survivor while the peer is still Inconsistent leaves
+			// no UpToDate replica to promote.
 			out, _, _, err := f.ssh.RunCommand(ctx, standby.IP, "drbdadm role cms_data")
-			return err == nil && strings.TrimSpace(out) == "Primary/Secondary"
+			return err == nil && strings.TrimSpace(out) == "Primary/Secondary" && f.drbdSynced(ctx, standby.IP)
 		}) {
 			pass = false
-			logging.Error("%s did not return as Secondary (%s is not Primary/Secondary)", primary.Name, standby.Name)
-			f.logFailoverDiagnostics(ctx, "restarted master did not come back as Secondary")
+			logging.Error("%s did not return as synced Secondary (%s is not Primary/Secondary + UpToDate/UpToDate)", primary.Name, standby.Name)
+			f.logFailoverDiagnostics(ctx, "restarted master did not come back as synced Secondary")
 		}
 	}
 
@@ -382,17 +383,55 @@ func (f *FailoverTester) drbdPrimary(ctx context.Context) (primary, standby conf
 }
 
 // requireDRBDPreflight asserts the state the failover depends on: the watchdog
-// on the survivor is active and can promote, and the database is healthy on the
-// writer. Without this a broken watchdog or an already-down MariaDB is reported
-// as a failed failover even though the node loss was not the cause.
+// on the survivor is active and can promote, the replicated volume is fully
+// synchronized (UpToDate/UpToDate and Connected), and the database is healthy
+// on the writer. Without this a broken watchdog, mid-resync secondary, or
+// already-down MariaDB is reported as a failed failover (or kills the sole
+// UpToDate replica).
 func (f *FailoverTester) requireDRBDPreflight(ctx context.Context, primary, standby config.NodeDetail) error {
 	if err := f.requireWatchdog(ctx, standby); err != nil {
+		return err
+	}
+	if err := f.requireDRBDSynced(ctx, primary); err != nil {
 		return err
 	}
 	if !f.mariadbRunningOn(ctx, primary.IP, primary) {
 		return fmt.Errorf("mariadb-0 is not Running and Ready on %s before the failover", primary.Name)
 	}
 	return nil
+}
+
+func (f *FailoverTester) requireDRBDSynced(ctx context.Context, primary config.NodeDetail) error {
+	dstateOut, dstateErr, dCode, err := f.ssh.RunCommand(ctx, primary.IP, "drbdadm dstate cms_data")
+	if err != nil || dCode != 0 {
+		return fmt.Errorf("read DRBD disk state on %s (exit %d): %v %s", primary.Name, dCode, err, strings.TrimSpace(dstateErr))
+	}
+	dstate := strings.TrimSpace(dstateOut)
+	if dstate != "UpToDate/UpToDate" {
+		return fmt.Errorf("DRBD volume on %s is not fully synchronized (dstate=%q, want UpToDate/UpToDate): refusing to disrupt sole UpToDate primary", primary.Name, dstate)
+	}
+	cstateOut, cstateErr, cCode, err := f.ssh.RunCommand(ctx, primary.IP, "drbdadm cstate cms_data")
+	if err != nil || cCode != 0 {
+		return fmt.Errorf("read DRBD connection state on %s (exit %d): %v %s", primary.Name, cCode, err, strings.TrimSpace(cstateErr))
+	}
+	cstate := strings.TrimSpace(cstateOut)
+	if cstate != "Connected" && cstate != "Established" {
+		return fmt.Errorf("DRBD connection on %s is not Connected (cstate=%q): refusing to disrupt primary", primary.Name, cstate)
+	}
+	return nil
+}
+
+func (f *FailoverTester) drbdSynced(ctx context.Context, host string) bool {
+	dstateOut, _, dCode, err := f.ssh.RunCommand(ctx, host, "drbdadm dstate cms_data")
+	if err != nil || dCode != 0 || strings.TrimSpace(dstateOut) != "UpToDate/UpToDate" {
+		return false
+	}
+	cstateOut, _, cCode, err := f.ssh.RunCommand(ctx, host, "drbdadm cstate cms_data")
+	if err != nil || cCode != 0 {
+		return false
+	}
+	cstate := strings.TrimSpace(cstateOut)
+	return cstate == "Connected" || cstate == "Established"
 }
 
 // requireWatchdog fails unless drbd-failover-watchdog is active on node.
@@ -515,16 +554,15 @@ func (f *FailoverTester) testDRBDPowerCutFailover(ctx context.Context, opts Fail
 			f.logFailoverDiagnostics(ctx, "the power-cut master did not come back")
 		} else if !retry.Wait(ctx, restoreRoleTimeout, 5*time.Second, func() bool {
 			// The point of the scenario: the node that comes back with stale
-			// Primary metadata must end up as the Secondary, with the survivor
-			// as the only writer. The budget covers the boot guard, the
-			// reconnect and the resync after-sb-1pri triggers.
+			// Primary metadata must end up as the Secondary and resync to
+			// UpToDate/UpToDate, with the survivor as the only writer.
 			out, _, _, err := f.ssh.RunCommand(ctx, standby.IP, "drbdadm role cms_data")
-			return err == nil && strings.TrimSpace(out) == "Primary/Secondary"
+			return err == nil && strings.TrimSpace(out) == "Primary/Secondary" && f.drbdSynced(ctx, standby.IP)
 		}) {
 			pass = false
-			logging.Error("%s did not come back as Secondary (%s is not Primary/Secondary): stale Primary metadata can split the volume",
+			logging.Error("%s did not come back as synced Secondary (%s is not Primary/Secondary + UpToDate/UpToDate): stale Primary metadata can split the volume",
 				primary.Name, standby.Name)
-			f.logFailoverDiagnostics(ctx, "power-cut master did not come back as Secondary")
+			f.logFailoverDiagnostics(ctx, "power-cut master did not come back as synced Secondary")
 		}
 	}
 
@@ -883,8 +921,16 @@ func (f *FailoverTester) printSkipped(name, reason string) failoverResult {
 // node that was supposed to be restored is still unreachable hides a failed
 // restore and leaves the lab degraded for the next scenario.
 func (f *FailoverTester) restoreNode(ctx context.Context, node config.NodeDetail) error {
-	if err := f.libvirt.Start(ctx, node.Name); err != nil {
+	// Always attempt to power the disrupted VM back on even if the caller's
+	// context was cancelled (Ctrl+C / CI timeout), so chaos tests do not leave
+	// nodes permanently shut off.
+	startCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	if err := f.libvirt.Start(startCtx, node.Name); err != nil {
 		return fmt.Errorf("restore %s: %w", node.Name, err)
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
 	if !f.waitForSSH(ctx, node.IP, restoreSSHTimeout) {
 		return fmt.Errorf("%s did not accept SSH within %s after the restart", node.Name, restoreSSHTimeout)

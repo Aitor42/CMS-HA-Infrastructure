@@ -583,3 +583,26 @@ func TestRekeyConfig(t *testing.T) {
 		t.Fatal("failed rekey modified the config file")
 	}
 }
+
+func TestValidateRejectsNewlinesInFenceCommands(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		off   string
+		state string
+	}{
+		{"newline in fence_command", "echo off\nid", "echo state"},
+		{"carriage return in fence_state_command", "echo off", "echo state\rid"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := Load("../../config.yaml")
+			if err != nil {
+				t.Fatalf("Load(config.yaml): %v", err)
+			}
+			cfg.DRBD.FenceCommand = tc.off
+			cfg.DRBD.FenceStateCommand = tc.state
+			if err := cfg.Validate(); err == nil {
+				t.Fatalf("Validate() accepted %s", tc.name)
+			}
+		})
+	}
+}
