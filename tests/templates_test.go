@@ -216,7 +216,7 @@ func TestTemplates_EmbeddedMonitoringConfigs(t *testing.T) {
 		// service it monitors: nginx_up/mysql_up/apache_up stay 1 while the
 		// daemon is down. Assert the service metric is part of each alert.
 		for _, want := range []string{
-			"mysql_up == 0 or up{job=\"mysql\"} == 0",
+			"max(mysql_up) == 0 or absent(mysql_up)",
 			"nginx_up == 0 or up{job=\"nginx\"} == 0",
 			"apache_up == 0 or up{job=\"apache\"} == 0",
 		} {
@@ -241,6 +241,36 @@ func TestTemplates_EmbeddedMonitoringConfigs(t *testing.T) {
 		}
 		if strings.Contains(rules, `nginx_http_requests_total{status`) {
 			t.Error("nginx_http_requests_total has no status label; the 5xx rate cannot be derived from it")
+		}
+	})
+
+	t.Run("cms-smoke.js rejects transport errors with status 0", func(t *testing.T) {
+		data, err := cms.TemplatesFS.ReadFile("templates/traffic/cms-smoke.js")
+		if err != nil {
+			t.Fatalf("read cms-smoke.js: %v", err)
+		}
+		src := string(data)
+		if strings.Contains(src, "=> r.status < 400") {
+			t.Fatal("cms-smoke.js uses `r.status < 400` which treats k6 transport errors (status === 0) as successes")
+		}
+		if strings.Count(src, "r.status >= 200 && r.status < 400") < 2 {
+			t.Fatal("cms-smoke.js must require `r.status >= 200 && r.status < 400` in both browse and login checks")
+		}
+	})
+
+	t.Run("prometheus.yml scrapes mysqld_exporter on all three masters", func(t *testing.T) {
+		data, err := os.ReadFile("../puppet/modules/role/files/prometheus/prometheus.yml")
+		if err != nil {
+			t.Fatalf("read prometheus.yml: %v", err)
+		}
+		prom := string(data)
+		for _, want := range []string{"192.168.10.11:9104", "192.168.10.12:9104", "192.168.10.16:9104"} {
+			if !strings.Contains(prom, want) {
+				t.Errorf("prometheus.yml missing mysql target %s", want)
+			}
+		}
+		if strings.Contains(prom, "192.168.10.13:9104") {
+			t.Error("prometheus.yml targets worker1 (192.168.10.13:9104) instead of master3 (192.168.10.16:9104)")
 		}
 	})
 }

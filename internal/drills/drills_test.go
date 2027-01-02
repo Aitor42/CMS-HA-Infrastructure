@@ -3,6 +3,8 @@ package drills
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -14,7 +16,7 @@ import (
 func TestRunCronJobCreatesAndWaitsForSuccess(t *testing.T) {
 	fake := &testutil.FakeExecutor{RunFunc: func(_ context.Context, _, cmd string) (string, string, int, error) {
 		if strings.Contains(cmd, "kubectl get job") {
-			return "1", "", 0, nil
+			return "1|", "", 0, nil
 		}
 		return "", "", 0, nil
 	}}
@@ -51,7 +53,7 @@ func TestRunCronJobReportsTimeoutWithDiagnostics(t *testing.T) {
 	fake := &testutil.FakeExecutor{RunFunc: func(_ context.Context, _, cmd string) (string, string, int, error) {
 		switch {
 		case strings.Contains(cmd, "kubectl get job"):
-			return "0", "", 0, nil
+			return "|", "", 0, nil
 		case strings.Contains(cmd, "kubectl describe job"):
 			return "job status: failed", "", 0, nil
 		default:
@@ -169,5 +171,85 @@ func TestRunTLSRenewalDrillRotatesTheCertificateAndWaitsForHTTPS(t *testing.T) {
 	}
 	if !strings.Contains(commands[1], "RENEW_FORCE=1") {
 		t.Errorf("renewal command = %q, want the forced production script", commands[1])
+	}
+}
+
+func TestLBProbeRejectsPlainHTTPOnlyServer(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusMovedPermanently)
+	}))
+	defer srv.Close()
+	host := strings.TrimPrefix(srv.URL, "http://")
+	if lbProbe(t.Context(), host, "cms.example.test") {
+		t.Fatal("default lbProbe accepted plain HTTP server; TLS renewal drill must require HTTPS")
+	}
+}
+
+func TestRunCronJobFailsFastWhenJobFails(t *testing.T) {
+	fake := &testutil.FakeExecutor{RunFunc: func(_ context.Context, _, cmd string) (string, string, int, error) {
+		switch {
+		case strings.Contains(cmd, "kubectl get job"):
+			// Real Kubernetes omits .status.succeeded when 0 (omitempty).
+			return "|True", "", 0, nil
+		case strings.Contains(cmd, "kubectl describe job"):
+			return "BackoffLimitExceeded", "", 0, nil
+		default:
+			return "", "", 0, nil
+		}
+	}}
+
+	start := time.Now()
+	name, err := runCronJob(t.Context(), fake, "10.0.0.1", "mariadb-restore-test", "cms-restore-drill", 5*time.Minute)
+	if err == nil {
+		t.Fatal("expected error for Failed job")
+	}
+	if name == "" {
+		t.Fatal("expected failed job name to be returned for cleanup")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("runCronJob did not fail fast on Failed condition (took %s)", elapsed)
+	}
+}
+
+func TestRunBackupDrillDeletesFailedJob(t *testing.T) {
+	cfg := &config.Config{
+		Backup: config.BackupConfig{Engine: "garage"},
+		Nodes: config.NodesConfig{
+			Masters: []config.NodeDetail{{Name: "m1", IP: "10.0.0.1"}},
+			Monitor: config.NodeDetail{Name: "mon", IP: "10.0.0.20"},
+		},
+	}
+	fake := &testutil.FakeExecutor{RunFunc: func(_ context.Context, _, cmd string) (string, string, int, error) {
+		if strings.Contains(cmd, "kubectl get job") {
+			return "|True", "", 0, nil
+		}
+		return "", "", 0, nil
+	}}
+	if err := runBackupDrill(t.Context(), cfg, fake); err == nil {
+		t.Fatal("expected backup drill failure")
+	}
+	deleted := false
+	for _, c := range fake.Commands {
+		if strings.Contains(c.Cmd, "kubectl delete job cms-backup-drill-") {
+			deleted = true
+			break
+		}
+	}
+	if !deleted {
+		t.Fatalf("failed backup drill job was leaked (commands: %v)", fake.Commands)
+	}
+}
+
+func TestCheckNoFiringAlertsRejectsPrometheusErrorPayload(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"status":"error","error":"query failed"}`))
+	}))
+	defer srv.Close()
+	// Run with a short timeout so the retry loop exits quickly on error status.
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	if err := checkNoFiringAlertsAt(ctx, srv.URL); err == nil {
+		t.Fatal("checkNoFiringAlerts accepted non-success Prometheus JSON status as zero firing alerts")
 	}
 }

@@ -60,6 +60,8 @@ scrape_configs:
     static_configs:
       - targets:
           - '192.168.10.11:9104'  # mysqld_exporter on internal-master1
+          - '192.168.10.12:9104'  # mysqld_exporter on internal-master2
+          - '192.168.10.16:9104'  # mysqld_exporter on internal-master3
 
   # ── K3s / Kubernetes API metrics ───────────────────────────────────────────
   # Uses the node_exporter port on masters (K3s exposes metrics via kubelet)

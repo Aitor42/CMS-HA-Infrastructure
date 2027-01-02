@@ -133,6 +133,16 @@ func TestLBReachableHTTPSRequiresTLS(t *testing.T) {
 			t.Fatal("LBReachableHTTPS = true, want false")
 		}
 	})
+
+	t.Run("does not follow redirects to external vhost", func(t *testing.T) {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "https://nonexistent.invalid.example/", http.StatusMovedPermanently)
+		}))
+		defer srv.Close()
+		if !LBReachableHTTPS(t.Context(), hostOf(t, srv.URL), vhost) {
+			t.Fatal("LBReachableHTTPS followed redirect instead of accepting 301 directly")
+		}
+	})
 }
 
 func hostOf(t *testing.T, rawURL string) string {

@@ -188,6 +188,10 @@ func (v *Verifier) inspectGrafana(ctx context.Context, monitorIP string, shipped
 				return "", fmt.Errorf("dashboard %q panel %q has no query", d.Title, p.Title)
 			}
 			for _, t := range p.Targets {
+				if t.Datasource.UID != "" && t.Datasource.UID != dashboards.DatasourceUID {
+					return "", fmt.Errorf("dashboard %q panel %q target %q points at datasource %q instead of %q",
+						d.Title, p.Title, t.RefID, t.Datasource.UID, dashboards.DatasourceUID)
+				}
 				if strings.TrimSpace(t.Expr) == "" {
 					return "", fmt.Errorf("dashboard %q panel %q has an empty query", d.Title, p.Title)
 				}
@@ -315,6 +319,8 @@ func grafanaGET(ctx context.Context, monitorIP, path, password string) (int, []b
 		body   []byte
 	)
 	err := retry.DoContext(ctx, grafanaReadyRetry, func(attemptCtx context.Context) error {
+		status = 0
+		body = nil
 		reqCtx, cancel := context.WithTimeout(attemptCtx, functionalTimeout)
 		defer cancel()
 

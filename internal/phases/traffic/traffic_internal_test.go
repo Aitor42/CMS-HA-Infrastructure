@@ -2,12 +2,14 @@ package traffic
 
 import (
 	"context"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/Aitor42/CMS-HA-Infrastructure/internal/config"
+	"github.com/Aitor42/CMS-HA-Infrastructure/internal/testutil"
 )
 
 func testConfig() *config.Config {
@@ -152,5 +154,46 @@ func TestFirstExistingFile(t *testing.T) {
 	}
 	if got := firstExistingFile(nil); got != "" {
 		t.Errorf("firstExistingFile(nil) = %q, want empty", got)
+	}
+}
+
+type stdinCapturingExecutor struct {
+	testutil.FakeExecutor
+	lastCmd   string
+	lastStdin string
+	out       string
+}
+
+func (e *stdinCapturingExecutor) RunCommandStdin(_ context.Context, _, cmd string, stdin io.Reader, dst io.Writer) (string, int, error) {
+	e.lastCmd = cmd
+	if stdin != nil {
+		b, _ := io.ReadAll(stdin)
+		e.lastStdin = string(b)
+	}
+	if dst != nil {
+		_, _ = io.WriteString(dst, e.out)
+	}
+	return "", 0, nil
+}
+
+func TestDBQueriesStreamsPasswordViaStdinNotArgv(t *testing.T) {
+	const secret = "super-secret-db-pass!"
+	exec := &stdinCapturingExecutor{out: "http://cms.example.test\n"}
+	if err := testDBQueries(t.Context(), exec, "192.168.10.11", "wp_user", secret, "wordpress"); err != nil {
+		t.Fatalf("testDBQueries: %v", err)
+	}
+	if strings.Contains(exec.lastCmd, secret) || strings.Contains(exec.lastCmd, "MYSQL_PWD=") {
+		t.Fatalf("DB password leaked into remote command/argv: %q", exec.lastCmd)
+	}
+	if !strings.Contains(exec.lastStdin, secret) {
+		t.Fatalf("DB password not passed via stdin: %q", exec.lastStdin)
+	}
+	if !strings.Contains(exec.lastCmd, `[ -n "$POD" ]`) {
+		t.Fatalf("command does not guard against empty $POD: %q", exec.lastCmd)
+	}
+	for _, bad := range []string{"pass\nssl=0", "pass\rfoo", "pass\x00bar"} {
+		if err := testDBQueries(t.Context(), exec, "192.168.10.11", "wp_user", bad, "wordpress"); err == nil {
+			t.Fatalf("testDBQueries accepted password with control char %q", bad)
+		}
 	}
 }

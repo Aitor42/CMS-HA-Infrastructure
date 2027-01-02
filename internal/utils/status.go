@@ -73,7 +73,9 @@ func CollectSSHStatus(ctx context.Context, cfg *config.Config, s ssh.Executor, l
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			state, err := l.DomainState(ctx, node.Name)
+			stateCtx, stateCancel := context.WithTimeout(ctx, 10*time.Second)
+			state, err := l.DomainState(stateCtx, node.Name)
+			stateCancel()
 			if err != nil {
 				state = "unknown"
 			}
@@ -85,9 +87,9 @@ func CollectSSHStatus(ctx context.Context, cfg *config.Config, s ssh.Executor, l
 				// bounded per-node budget stops a hung SSH command from
 				// blocking the whole status sweep forever.
 				probeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-				_, _, _, err := s.RunCommand(probeCtx, node.IP, "echo ok")
+				_, _, code, err := s.RunCommand(probeCtx, node.IP, "echo ok")
 				cancel()
-				if err == nil {
+				if err == nil && code == 0 {
 					sshStatus = "OK"
 				}
 			}

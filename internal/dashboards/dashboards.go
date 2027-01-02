@@ -224,9 +224,10 @@ func joinCapped(items []string) string {
 func PrometheusBaseURL(rwURL string) string {
 	u, err := url.Parse(rwURL)
 	if err == nil && u.Scheme != "" && u.Host != "" {
-		return u.Scheme + "://" + u.Host
+		prefix := strings.TrimSuffix(strings.TrimSuffix(strings.TrimSuffix(u.Path, "/"), "/api/v1/write"), "/")
+		return u.Scheme + "://" + u.Host + prefix
 	}
-	trimmed := strings.TrimSuffix(rwURL, "/api/v1/write")
+	trimmed := strings.TrimSuffix(strings.TrimSuffix(rwURL, "/"), "/api/v1/write")
 	return strings.TrimSuffix(trimmed, "/")
 }
 

@@ -74,12 +74,18 @@ func TestGrafanaAdminResetCommandStreamsThePasswordOnStdin(t *testing.T) {
 	if !strings.HasSuffix(cmd, tail) {
 		t.Fatalf("grafanaAdminResetCommand() does not end with %q: %q", tail, cmd)
 	}
-	read := "sed -n 's/^GF_SECURITY_ADMIN_PASSWORD=//p' " + grafanaAdminEnvPath + " | "
+	read := "sed -n 's/^GF_SECURITY_ADMIN_PASSWORD=//p' '" + grafanaAdminEnvPath + "' | "
 	if !strings.Contains(cmd, read) {
 		t.Fatalf("grafanaAdminResetCommand() does not stream the password from %s: %q", grafanaAdminEnvPath, cmd)
 	}
 	if strings.Contains(cmd, "reset-admin-password '") {
 		t.Fatalf("grafanaAdminResetCommand() still passes the password as an argument: %q", cmd)
+	}
+	if !strings.Contains(cmd, "runuser -u grafana --") {
+		t.Fatalf("grafanaAdminResetCommand() must run grafana cli as grafana user: %q", cmd)
+	}
+	if !strings.Contains(cmd, "set -eo pipefail") {
+		t.Fatalf("grafanaAdminResetCommand() must enable errexit and pipefail: %q", cmd)
 	}
 }
 
@@ -199,11 +205,12 @@ func TestDeployAlertRulesValidatesBeforeReloading(t *testing.T) {
 		t.Fatalf("deployAlertRules ran %d commands, want 1", len(commands))
 	}
 	check := strings.Index(commands[0], "promtool check rules")
+	move := strings.Index(commands[0], "mv -f ")
 	reload := strings.Index(commands[0], "systemctl reload prometheus")
-	if check < 0 || reload < 0 || check > reload {
-		t.Fatalf("deployAlertRules command does not validate before reloading: %q", commands[0])
+	if check < 0 || move < 0 || reload < 0 || check > move || move > reload {
+		t.Fatalf("deployAlertRules command must validate staged rules before replacing and reloading: %q", commands[0])
 	}
-	rules := string(fake.Files["192.168.10.20"]["/etc/prometheus/alert-rules.yml"])
+	rules := string(fake.Files["192.168.10.20"]["/etc/prometheus/alert-rules.yml.staging"])
 	if !strings.Contains(rules, "groups:") {
 		t.Errorf("deployed alert rules = %q, want the embedded rule file", rules)
 	}

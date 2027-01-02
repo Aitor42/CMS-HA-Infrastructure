@@ -114,9 +114,7 @@ func (p *Phase) generatedPrometheusConfig() ([]byte, error) {
 	add("node_exporter", nodeTargets)
 	add("nginx", targetsFromDetails(p.cfg.Nodes.LBs, 9113))
 	add("apache", targetsFromDetails(p.cfg.Nodes.CMSFrontends, 9117))
-	if master, ok := p.cfg.FirstMaster(); ok {
-		add("mysql", []string{net.JoinHostPort(master.IP, "9104")})
-	}
+	add("mysql", targetsFromDetails(p.cfg.Nodes.Masters, 9104))
 
 	clusterDetails := make([]config.NodeDetail, 0, len(p.cfg.Nodes.Masters)+len(p.cfg.Nodes.Workers))
 	clusterDetails = append(clusterDetails, p.cfg.Nodes.Masters...)

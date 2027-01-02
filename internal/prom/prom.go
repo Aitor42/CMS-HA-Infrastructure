@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/Aitor42/CMS-HA-Infrastructure/internal/httpcheck"
@@ -22,6 +23,7 @@ const Timeout = 30 * time.Second
 // "this series must exist" checks, where an empty result is a failure with a
 // different cause than a transport error.
 func Series(ctx context.Context, base, expr string) ([]float64, error) {
+	base = strings.TrimSuffix(base, "/")
 	query := url.Values{"query": {expr}}
 	status, body, err := httpcheck.Get(ctx, base+"/api/v1/query?"+query.Encode(), "", Timeout, false)
 	if err != nil {
